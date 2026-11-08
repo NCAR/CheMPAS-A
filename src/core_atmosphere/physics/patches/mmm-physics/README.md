@@ -5,9 +5,9 @@ pin is tag `20250616-MPASv8.3`, revision
 `a4baf7f3243d1db0dbc5f63473f895bdbdc05c30`. `checkout_externals` fetches it
 into `physics_mmm/`.
 
-The MICM gas PBL transport needs one
-quantity that MMM-physics computes but does not export. The patches here add
-that export. `../../apply_mmm_patches.sh` applies them, and the physics Makefile
+The MICM gas PBL transport needs
+quantities that MMM-physics computes but does not export. The patches here add
+those exports. `../../apply_mmm_patches.sh` applies them, and the physics Makefile
 runs it before it builds MMM-physics.
 
 `checkout_externals` skips every external, with only a warning, while any
@@ -34,6 +34,8 @@ removed.
 | Patch | Change |
 | --- | --- |
 | `bl_ysu-export-xkzq.patch` | Adds the optional `intent(out)` argument `xkzqx(its:,:)` to `bl_ysu_run`. It holds the exchange coefficient [m² s⁻¹] that YSU's moisture and passive-tracer (`qmix`) solve uses at the interface between layers k and k+1: `xkzh` above the PBL top, and the entrainment-zone adjustment applied. When the argument is absent, results are unchanged. |
+| `bl_mynn_subroutines-export-plumes.patch` | Makes the number of MYNN updraft plumes a public parameter, `mynn_edmf_nup` (8, the value `DMP_mf` already used), and adds the optional `intent(out)` arguments `aw_up(kts:kte,1:nup)` and `ent_up(kts:kte,1:nup)` to `DMP_mf`. For each plume, `aw_up(k,i)` is `UPA*UPW*Psig_w` [m s⁻¹] on the top face of layer k after the flux limiter, so that summing `rhoz*aw_up` over plumes gives MYNN's `s_aw(k+1)`. It is zero where the scheme does not transport. `ent_up(k,i)` is the fraction `ENT*dz` that mixes the plume with layer k, and is set only where the plume leaves layer k through its top face. Other results are unchanged. |
+| `bl_mynn-export-plumes.patch` | Adds the optional `intent(out)` arguments `edmf_aw_up(its:,kts:,:)` and `edmf_ent_up(its:,kts:,:)` to `bl_mynn_run`, filled from `DMP_mf`, zero when the updraft scheme is off, and makes `bl_mynn` re-export `mynn_edmf_nup`. When the arguments are absent, results are unchanged. |
 
 MMM-physics is distributed under the BSD 3-Clause License, Copyright (c) 2022,
 National Center for Atmospheric Research. The patches contain portions of its
