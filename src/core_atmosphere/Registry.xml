@@ -2436,7 +2436,7 @@
 
                 <nml_option name="config_micm_pbl_transport" type="logical" default_value="false" in_defaults="false"
                      units="-"
-                     description="Vertically mix every independently transported MICM gas with the active PBL scheme's scalar exchange (YSU at the default PBL interval; other configurations stop at initialization)."
+                     description="Vertically mix every independently transported MICM gas with the active PBL scheme's scalar exchange: YSU, or MYNN with or without its mass-flux scheme, at any config_pbl_interval (the operator from the last PBL call is applied every step). Unsupported configurations stop at initialization."
                      possible_values=".true. or .false."/>
 
                 <nml_option name="config_micm_transport_budget" type="logical" default_value="false" in_defaults="false"
