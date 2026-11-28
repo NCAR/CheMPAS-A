@@ -3,7 +3,7 @@
  use mpas_kind_types,only: kind_phys => RKIND
  use mpas_log
 
- use bl_mynn,only: bl_mynn_run
+ use bl_mynn,only: bl_mynn_run,mynn_edmf_nup,mynn_edmf_ndown
  use bl_mynn_post,only: bl_mynn_post_run
  use bl_mynn_pre,only: bl_mynn_pre_run
 
@@ -51,6 +51,7 @@
                   bl_mynn_dheat_opt , bl_mynn_edmf      , bl_mynn_edmf_dd    , bl_mynn_edmf_mom   , &
                   bl_mynn_edmf_tke  , bl_mynn_output    , bl_mynn_mixscalars , bl_mynn_cloudmix   , &
                   bl_mynn_mixqt     , errmsg            , errflg                                    &
+                 ,edmf_aw_up        , edmf_ent_up       , edmf_aw_dn         , edmf_ent_dn          &
 #if(WRF_CHEM == 1)
                  ,mix_chem   , nchem        , kdvel       , ndvel        , chem3         , vd3d   , &
                   frp_mean   , emis_ant_no                                                          &
@@ -231,6 +232,17 @@
     qbuoy,       &!
     qdiss         !
 
+!per-plume updraft export for MICM gas transport (MMM-physics patch, P4b of docs/plans/pbl-transport.md):
+!area-weighted plume velocity [m s-1] on the top face of layer k and the plume's mixing fraction through layer k;
+!and per-downdraft export (P4c): area-weighted downward speed [m s-1] on the bottom face of layer k and the
+!mixing fraction through layer k. Written for k = kts..kte.
+ real(kind=kind_phys),intent(out),dimension(ims:ime,kms:kme,jms:jme,mynn_edmf_nup),optional:: &
+    edmf_aw_up,  &!
+    edmf_ent_up   !
+ real(kind=kind_phys),intent(out),dimension(ims:ime,kms:kme,jms:jme,mynn_edmf_ndown),optional:: &
+    edmf_aw_dn,  &!
+    edmf_ent_dn   !
+
 #if(WRF_CHEM == 1)
 !--- input arguments for PBL and free-tropospheric mixing of chemical species:
  logical,intent(in):: mix_chem
@@ -296,6 +308,11 @@
  real(kind=kind_phys),dimension(its:ite,kts:kte):: &
     exchh_hv,exchm_hv,dqke_hv,qwt_hv,qshear_hv,qbuoy_hv,qdiss_hv
 
+!plume export work arrays, allocated only when the caller asks for the export (an unallocated array is an
+!absent argument of bl_mynn_run), so MYNN without gas transport carries no extra memory:
+ real(kind=kind_phys),dimension(:,:,:),allocatable:: &
+    awup_hv,entup_hv,awdn_hv,entdn_hv
+
  real(kind=kind_phys),dimension(its:ite,kts:kte):: &
     sqv_hv,sqc_hv,sqi_hv,sqs_hv
 
@@ -335,6 +352,11 @@
  if(bl_mynn_topdown    == 1) mynn_topdown_l    = .true.
 
  dheat_opt = bl_mynn_dheat_opt
+
+ if(present(edmf_aw_up) .and. present(edmf_ent_up)) &
+    allocate(awup_hv(its:ite,kts:kte,mynn_edmf_nup),entup_hv(its:ite,kts:kte,mynn_edmf_nup))
+ if(present(edmf_aw_dn) .and. present(edmf_ent_dn)) &
+    allocate(awdn_hv(its:ite,kts:kte,mynn_edmf_ndown),entdn_hv(its:ite,kts:kte,mynn_edmf_ndown))
 
  do j = jts,jte
 
@@ -590,7 +612,8 @@
             bl_mynn_output     = mynn_output_l      , &
             bl_mynn_cloudmix   = mynn_mixclouds_l   , &
             bl_mynn_mixqt      = mynn_mixqt_l       , &
-            its = its , ite = ite , kts = kts , kte = kte , kme = kme , errmsg = errmsg , errflg = errflg )
+            its = its , ite = ite , kts = kts , kte = kte , kme = kme , errmsg = errmsg , errflg = errflg , &
+            edmf_aw_up = awup_hv , edmf_ent_up = entup_hv , edmf_aw_dn = awdn_hv , edmf_ent_dn = entdn_hv )
 
 
     !--- conversion of tendencies in terms of specific contents to in terms of mixing ratios:
@@ -725,6 +748,23 @@
           exch_m(i,k,j) = exchm_hv(i,k)
        enddo
     enddo
+
+    if(present(edmf_aw_up) .and. present(edmf_ent_up)) then
+       do k = kts,kte
+          do i = its,ite
+             edmf_aw_up(i,k,j,:)  = awup_hv(i,k,:)
+             edmf_ent_up(i,k,j,:) = entup_hv(i,k,:)
+          enddo
+       enddo
+    endif
+    if(present(edmf_aw_dn) .and. present(edmf_ent_dn)) then
+       do k = kts,kte
+          do i = its,ite
+             edmf_aw_dn(i,k,j,:)  = awdn_hv(i,k,:)
+             edmf_ent_dn(i,k,j,:) = entdn_hv(i,k,:)
+          enddo
+       enddo
+    endif
 
     if(present(qwt)   .and. present(qbuoy) .and. present(qshear) .and. &
        present(qdiss) .and. present(dqke)) then

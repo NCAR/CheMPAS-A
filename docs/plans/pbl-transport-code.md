@@ -828,6 +828,23 @@ flowchart TD
 
 ### 6.3 🟠 YSU wrapper — export the scalar operator, do not mix stale gas
 
+> **As implemented in P3** (see the plan's P3 section). The sketches in 6.2–6.5 are the design; the code
+> differs in these details:
+> - The MMM-physics export is the optional `xkzqx` argument of `bl_ysu_run`, added by the hash-checked
+>   patch `physics/patches/mmm-physics/bl_ysu-export-xkzq.patch`, which the physics Makefile applies.
+>   `xkzqx(k)` sits on the interface between layers k and k+1 (`xkzqx(kte) = 0`). This differs from
+>   `exch_h`, which YSU stores on the bottom face of layer k+1. The wrapper passes it out as the optional
+>   `exch_q`.
+> - `pbl_gas_init(block, nTransport)` reads the configs. The P1 gate wrapper logs the scheme and stops the
+>   model for MYNN (until P4), unknown schemes, a surface layer of `off`, and nondefault intervals (until
+>   P5). The `suite` resolution happens earlier, in `physics_namelist_check`, which also rejects YSU
+>   without a surface layer.
+> - The operator is `G(k+1) = 0.5*(m_d(k)+m_d(k+1))*xkzq(k)/dzc**2`, with `m_d = rho_p/(1+qv)*dz =
+>   zz*rho_zz*dz` (`pbl_gas_exchange`). It is held in module memory per owned column, with an active
+>   mask. There are no Registry restart fields: with `config_pbl_interval = 'none'`, every step refreshes
+>   the operator before it is used, so restart caching waits for P5.
+> - An invalid column (negative or non-finite K, nonpositive mass) stops the model.
+
 ```fortran
 ! ⚪ EXISTING — src/core_atmosphere/physics/physics_wrf/module_bl_ysu.F:237
    integer,  parameter :: nmix = 0
@@ -1006,6 +1023,23 @@ flowchart TD
  enddo
  end subroutine pbl_edmf_updraft_column
 ```
+
+> **As implemented in P4** (see the plan's P4 section). The sketches in 6.2, 6.4, 6.5 and 6.7 are the
+> design; the code differs in these details:
+> - The gate accepts MYNN in every mode. `pbl_gas_capability` has no MYNN arguments; `pbl_gas_init` reads
+>   `config_mynn_edmf`/`config_mynn_edmf_dd` only to choose the operator (MYNN runs downdrafts only
+>   inside its updraft scheme).
+> - Local diffusion uses MYNN's own `exch_h` (no patch): `G(k) = rhoz_d(k)*exch_h(k)/dzk` on the bottom
+>   face of layer k, with MYNN's face-density interpolation and `rho_d = rho_p/(1+qv)`
+>   (`pbl_gas_exchange_faces`). MYNN's mass-flux floor on `khdz` is not copied.
+> - The plume export is per plume, not bulk `edmf_mu`/`edmf_ent`: two hash-checked patches add
+>   `aw_up`/`ent_up` (`DMP_mf`, 8 plumes, top face of layer k) and `aw_dn`/`ent_dn` (`DDMF_JPL`,
+>   5 downdrafts, bottom face of layer k) and pass them out of `bl_mynn_run`; the MPAS wrapper passes
+>   them as optional `edmf_aw_up`, `edmf_ent_up`, `edmf_aw_dn`, `edmf_ent_dn`.
+> - Each plume is made mass-consistent at store time, `E = max(eps*M_in/(1-eps), M_out-M_in)`, and the
+>   kernel (`mpas_atmphys_pbl_edmf`) rebuilds plume gas each substep and applies plume flux with upwind
+>   compensating motion; the substep count bounds every layer's outflow, so each update is convex.
+>   Updrafts and downdrafts are applied together after the diffusion.
 
 ### 6.8 🟠 What is deliberately not reused from WRF-Chem paths
 

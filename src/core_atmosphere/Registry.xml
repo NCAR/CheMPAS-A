@@ -2434,6 +2434,16 @@
                      description="logical for turning on/off top-down, radiation_driven mixing"
                      possible_values=".true. to turn on top-down radiation_driven mixing; .false. otherwise"/>
 
+                <nml_option name="config_micm_pbl_transport" type="logical" default_value="false" in_defaults="false"
+                     units="-"
+                     description="Vertically mix every independently transported MICM gas with the active PBL scheme's scalar exchange: YSU, or MYNN with or without its mass-flux scheme, at any config_pbl_interval (the operator from the last PBL call is applied every step), with parameterized convection off (config_convection_scheme = 'off') and one OpenMP thread. Unsupported configurations stop at initialization. See docs/plans/pbl-transport.md."
+                     possible_values=".true. or .false."/>
+
+                <nml_option name="config_micm_transport_budget" type="logical" default_value="false" in_defaults="false"
+                     units="-"
+                     description="Log the domain budget of each transported MICM gas for each transport process every model step: masses before and after, increment, largest column residual, extrema, active columns, operator refresh time and time step (a diagnostic; one set of MPI reductions per step). See check_transport_budget.py."
+                     possible_values=".true. or .false."/>
+
                 <nml_option name="config_urban_physics" type="logical" default_value="false" in_defaults="false"
                      units="-"
                      description="logical for turn on/off the urban physics parameterization"
