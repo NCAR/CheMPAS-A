@@ -64,29 +64,29 @@ module mpas_quacs
 
     ! Where a variable has values.
     integer(kind=c_int), parameter :: QUACS_CELL           = 1, &
-                                       QUACS_INTERFACE      = 2, &
-                                       QUACS_SURFACE_CELL   = 3, &
-                                       QUACS_MODEL_TOP_CELL = 4, &
-                                       QUACS_COLUMN         = 5, &
-                                       QUACS_DOMAIN         = 6
+                                      QUACS_INTERFACE      = 2, &
+                                      QUACS_SURFACE_CELL   = 3, &
+                                      QUACS_MODEL_TOP_CELL = 4, &
+                                      QUACS_COLUMN         = 5, &
+                                      QUACS_DOMAIN         = 6
 
     ! QUACS variable types
     integer(kind=c_int), parameter :: QUACS_FLOAT = 1, &
-                                       QUACS_INT   = 2, &
-                                       QUACS_BOOL  = 3
+                                      QUACS_INT   = 2, &
+                                      QUACS_BOOL  = 3
 
     ! Variable permissions for parameterizations
     integer(kind=c_int), parameter :: QUACS_READ_ONLY = 1, &
-                                       QUACS_UPDATE    = 2, &
-                                       QUACS_OWN       = 3
+                                      QUACS_UPDATE    = 2, &
+                                      QUACS_OWN       = 3
 
     ! Host-application storage types. MPAS integers are 32-bit. Booleans are
     ! stored as integers that are 0 (False) or 1 (True).
     integer(kind=c_int), parameter :: QUACS_STORAGE_FLOAT32 = 1, &
-                                       QUACS_STORAGE_FLOAT64 = 2, &
-                                       QUACS_STORAGE_INT32   = 3, &
-                                       QUACS_STORAGE_INT64   = 4, &
-                                       QUACS_STORAGE_BOOL    = 5
+                                      QUACS_STORAGE_FLOAT64 = 2, &
+                                      QUACS_STORAGE_INT32   = 3, &
+                                      QUACS_STORAGE_INT64   = 4, &
+                                      QUACS_STORAGE_BOOL    = 5
     integer(kind=c_int), parameter :: REAL_STORAGE = &
         merge(QUACS_STORAGE_FLOAT64, QUACS_STORAGE_FLOAT32, RKIND == R8KIND)
     
@@ -110,14 +110,6 @@ module mpas_quacs
             character(kind=c_char), intent(in) :: config_path(*)
             integer(kind=c_int) :: status
         end function quacs_initialize_c
-
-        function quacs_map_name_c(name, host_name) &
-            bind(C, name='quacs_map_name') result(status)
-            import :: c_char, c_int
-            character(kind=c_char), intent(in) :: name(*)
-            character(kind=c_char), intent(in) :: host_name(*)
-            integer(kind=c_int) :: status
-        end function quacs_map_name_c
 
         function quacs_variable_count_c(count) &
             bind(C, name='quacs_variable_count') result(status)
@@ -189,12 +181,6 @@ module mpas_quacs
     end interface
 #endif
 
-    ! The MPAS name of each MPAS variable that has a different name in QUACS.
-    ! Each column holds the QUACS name, then the MPAS name.
-    character(len=*), dimension(2, 1), parameter :: name_map = reshape( &
-        [ character (len=ShortStrKIND) :: &
-        'base_state_pressure', 'pressure_base'], [2, 1])
-
     ! A variable used by QUACS parameterizations
     type quacs_variable
         character(len=:), allocatable :: name
@@ -252,13 +238,6 @@ contains
         call check(quacs_initialize_c(&
             trim(config_quacs_config_file)//c_null_char), 'starting')
         running = .true.
-
-        do i = 1, size(name_map, 2)
-            call check(quacs_map_name_c( &
-                trim(name_map(1,i))//c_null_char, &
-                trim(name_map(2,i))//c_null_char &
-                ), 'mapping the name '//trim(name_map(1,i)))
-        end do
 
         call check(quacs_variable_count_c(count), 'counting its variables')
         allocate(variables(count))

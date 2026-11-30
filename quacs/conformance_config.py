@@ -6,14 +6,28 @@ log at the end of a run.
 """
 
 from quacs.conformance import VerticalOrderCheck, default_checks
+from quacs.shapes import GridShape
+from quacs.variables import VariableDefinition
 
 checks = default_checks()
 
-vertical_order = VerticalOrderCheck("base_state_pressure", "Pa", increases_upward=False)
+base_state_pressure = VariableDefinition(
+    "base_state_pressure",
+    GridShape.CELL,
+    "float",
+    "Pa",
+    "base-state pressure",
+)
+
+vertical_order = VerticalOrderCheck(base_state_pressure, increases_upward=False)
 
 parameterizations = [*checks, vertical_order]
 
 hooks = {
     "initial_conditions": [check.name for check in checks],
     "before_dynamics": [check.name for check in parameterizations],
+}
+
+names = {
+    base_state_pressure: "pressure_base",
 }
