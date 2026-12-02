@@ -96,9 +96,7 @@ RUN cd /tmp \
              -DMUSICA_ENABLE_CARMA=OFF \
     && cmake --build build -j"$(nproc)" \
     && cmake --install build \
-    && rm -rf /tmp/musica \
-    && find /usr/local -name 'musica-fortran.pc' \
-           -exec sed -i 's/^Libs:.*/& -lfmt -lstdc++/' {} \;
+    && rm -rf /tmp/musica
 
 # ---- QUACS ----
 # QUACS is installed in a Python virtual environment under /usr/local, and the
