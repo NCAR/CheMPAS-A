@@ -277,6 +277,7 @@ echo ""
 if grep -q "^    Critical error messages = *[1-9]" log.atmosphere.0000.out 2>/dev/null; then
     echo "ERROR: atmosphere_model encountered critical errors" >&2
     tail -20 log.atmosphere.0000.out
+    cat log.atmosphere.*.err
     exit 1
 fi
 

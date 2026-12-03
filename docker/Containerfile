@@ -28,7 +28,9 @@ RUN dnf -y update && dnf -y install \
 
 ENV PATH="/usr/lib64/openmpi/bin:${PATH}" \
     LD_LIBRARY_PATH="/usr/lib64/openmpi/lib:${LD_LIBRARY_PATH:-}" \
-    MPI_DIR="/usr/lib64/openmpi"
+    MPI_DIR="/usr/lib64/openmpi" \
+    OPENBLAS_NUM_THREADS=1 \
+    OMP_NUM_THREADS=1
 
 # ---- PnetCDF ----
 ARG PNETCDF_VERSION=1.14.0
@@ -210,10 +212,10 @@ RUN ldconfig
 RUN pkg-config --exists musica-fortran && echo "musica-fortran found" \
     || (echo "ERROR: musica-fortran not found via pkg-config" && exit 1)
 
-WORKDIR /mpas
-
 # verify QUACS is findable, and that its Python environment works in the container
 RUN pkg-config --exists quacs_embed && echo "quacs_embed found" \
     || (echo "ERROR: quacs_embed not found in pkg-config" && exit 1)
 RUN /usr/local/quacs-venv/bin/python -c "import quacs.embed" \
     || (echo "ERROR: QUACS cannot be imported" && exit 1)
+
+WORKDIR /mpas
