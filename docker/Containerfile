@@ -103,13 +103,15 @@ RUN cd /tmp \
 # ---- QUACS ----
 # QUACS is installed in a Python virtual environment under /usr/local, and the
 # library that MPAS links with it is build for that environment's Python.
+# The `micm` extra installs the musica Python package. It is separate from the
+# musica library built above.
 ARG QUACS_GIT_TAG=main
 RUN dnf -y install python3-devel python3-pip \
     && dnf clean all \
     && python3 -m venv /usr/local/quacs-venv \
     && cd /tmp \
     && git clone --depth 1 --branch ${QUACS_GIT_TAG} https://github.com/cohere-llc/quacs.git \
-    && /usr/local/quacs-venv/bin/pip install  --no-cache-dir ./quacs \
+    && /usr/local/quacs-venv/bin/pip install  --no-cache-dir "./quacs[micm]" \
     && cmake -S quacs/embed -B quacs/embed/build \
              -DCMAKE_BUILD_TYPE=Release \
              -DCMAKE_INSTALL_PREFIX=/usr/local \
@@ -215,7 +217,7 @@ RUN pkg-config --exists musica-fortran && echo "musica-fortran found" \
 # verify QUACS is findable, and that its Python environment works in the container
 RUN pkg-config --exists quacs_embed && echo "quacs_embed found" \
     || (echo "ERROR: quacs_embed not found in pkg-config" && exit 1)
-RUN /usr/local/quacs-venv/bin/python -c "import quacs.embed" \
+RUN /usr/local/quacs-venv/bin/python -c "import quacs.embed, quacs.micm" \
     || (echo "ERROR: QUACS cannot be imported" && exit 1)
 
 WORKDIR /mpas

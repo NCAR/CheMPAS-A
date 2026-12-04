@@ -48,7 +48,7 @@ The `.devcontainer/` configuration mounts the repository source at `/mpas` insid
 
 1. To build the full runtime image with MPAS executables baked in (the `build` stage clones physics externals and downloads WRF lookup tables automatically):
    ```bash
-   docker build -t chempas --target build -f docker/Containerfile .
+   docker build --target build -t chempas -f docker/Containerfile .
    ```
 
 2. You can then run the container and proceed to the next section:
@@ -113,9 +113,12 @@ MPAS runs, even if no parameterizations are run in one of them:
   output stream by name.
 - Any other variable must be an MPAS field of the same name, or a constituent of `scalars`
   such as `qv`.
-- Parameterizations work on every cell of a block, including halo cells.
+- A variable with one value for the whole domain can also be a real or integer namelist
+  option of the same name, such as `config_dt` for the timestep.
+- Parameterizations work on the grid cells owned by an MPI rank, excluding halo cells.
 
-The container image installs QUACS in the Python virtual environment `/usr/local/quacs-venv`.
+The container image installs QUACS in the Python virtual environment `/usr/local/quacs-venv`,
+with the `musica` package that `quacs.micm` uses to solve chemistry with MICM.
 Set the `QUACS_PYTHON` environment variable to the `python` of another virtual environment
 where QUACS is installed to use that QUACS instead.
 

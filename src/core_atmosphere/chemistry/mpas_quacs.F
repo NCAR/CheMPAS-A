@@ -26,7 +26,12 @@
 !>                          time step
 !>  - `before_dynamics`: runs for each time step, before the dynamics
 !>
-!>  QUACS operates on every cell in every column, including halo cells.
+!>  QUACS operates on the cells the MPI rank owns, and not on halo cells.
+!>
+!>  A QUACS variable with one value for the whole domain can be an MPAS field
+!>  with no dimensions, or a real or integer namelist option, such as
+!>  `config_dt`.
+!>
 !>  Only one block per MPI rank is supported.
 !
 !-----------------------------------------------------------------------
@@ -359,7 +364,7 @@ contains
     !
     !> \brief Runs QUACS parameterizations for a labelled hook
     !> \details
-    !>  Parameterizations operate on all cells, including halo cells.
+    !>  Parameterizations operate on the cells that the MPI rank owns.
     !
     !-----------------------------------------------------------------------
     subroutine quacs_run_hook(block, label)
@@ -516,6 +521,9 @@ contains
     !> \details
     !>  Provides QUACS dimensions and memory location for MPAS state variables.
     !>  Rebinds variables whenever they change memory location.
+    !>
+    !>  The QUACS grid has only the cells that the MPI rank owns. These are
+    !>  the first `nCellsSolve` cells of every MPAS array. 
     !
     !-----------------------------------------------------------------------
     subroutine bind_variables(block)
@@ -526,10 +534,12 @@ contains
         type(block_type), pointer :: block
 
         ! Local variables
-        integer, pointer :: nCells, nVertLevels
+        integer, pointer :: nCells, nCellsSolve, nVertLevels
         integer :: i
 
         call mpas_pool_get_dimension(block % dimensions, 'nCells', nCells)
+        call mpas_pool_get_dimension(block % dimensions, 'nCellsSolve', &
+            nCellsSolve)
         call mpas_pool_get_dimension(block % dimensions, 'nVertLevels', &
             nVertLevels)
 
@@ -538,7 +548,7 @@ contains
                 call mpas_log_write('QUACS can only be used with one block '// &
                 'per MPI rank', messageType=MPAS_LOG_CRIT)
             end if
-            call check(quacs_set_grid_c(int(nCells, c_int), &
+            call check(quacs_set_grid_c(int(nCellsSolve, c_int), &
                 int(nVertLevels, c_int)), 'setting its grid')
             grid_is_set = .true.
         end if
@@ -563,7 +573,9 @@ contains
         use mpas_pool_routines, only : mpas_pool_get_field_info, &
                                        mpas_pool_get_array, &
                                        mpas_pool_get_subpool, &
-                                       mpas_pool_get_dimension
+                                       mpas_pool_get_dimension, &
+                                       mpas_pool_get_config, &
+                                       mpas_pool_config_type
 
         ! Arguments
         type(block_type), pointer :: block
@@ -695,10 +707,33 @@ contains
                 end if
             end if
 
+        else if (info % fieldType == -1 &
+                 .and. variable % shape == QUACS_DOMAIN) then
+
+            ! The variable is not a field, so it may be a namelist option
+            if (is_real .and. mpas_pool_config_type(block % configs, &
+                    variable % name) == MPAS_POOL_REAL) then
+                call mpas_pool_get_config(block % configs, variable % name, &
+                    real0d)
+                if (associated(real0d)) location = c_loc(real0d)
+            else if (variable % dtype == QUACS_INT &
+                     .and. mpas_pool_config_type(block % configs, &
+                     variable % name) == MPAS_POOL_INTEGER) then
+                call mpas_pool_get_config(block % configs, variable % name, &
+                    int0d)
+                if (associated(int0d)) location = c_loc(int0d)
+            end if
+
         end if
 
         if (.not. c_associated(location)) then
-            if (is_real) then
+            if (variable % shape == QUACS_DOMAIN) then
+                call mpas_log_write('QUACS uses the variable '// &
+                    variable % name//', which has one value for the whole '// &
+                    'domain, but MPAS has no field without dimensions and '// &
+                    'no real or integer namelist option with that name '// &
+                    'and type', messageType=MPAS_LOG_CRIT)
+            else if (is_real) then
                 call mpas_log_write('QUACS uses the variable '// &
                     variable % name//', but MPAS has no real field or '// &
                     'constituent of scalars with that name and the '// &
