@@ -5,19 +5,15 @@ to true in the `&quacs` namelist record. MPAS then writes the results of the che
 log at the end of a run.
 """
 
+from quacs import PerCell
 from quacs.conformance import VerticalOrderCheck, default_checks
-from quacs.shapes import GridShape
-from quacs.variables import VariableDefinition
 
 checks = default_checks()
 
-base_state_pressure = VariableDefinition(
-    "base_state_pressure",
-    GridShape.CELL,
-    "float",
-    "Pa",
-    "base-state pressure",
-)
+class base_state_pressure(PerCell[float]):
+    """base-state pressure"""
+
+    units = "Pa"
 
 vertical_order = VerticalOrderCheck(base_state_pressure, increases_upward=False)
 
