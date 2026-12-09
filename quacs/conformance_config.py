@@ -17,11 +17,9 @@ class base_state_pressure(PerCell[float]):
 
 vertical_order = VerticalOrderCheck(base_state_pressure, increases_upward=False)
 
-parameterizations = [*checks, vertical_order]
-
 hooks = {
-    "initial_conditions": [check.name for check in checks],
-    "before_dynamics": [check.name for check in parameterizations],
+    "initial_conditions": [*checks],
+    "before_dynamics": [*checks, vertical_order],
 }
 
 names = {
