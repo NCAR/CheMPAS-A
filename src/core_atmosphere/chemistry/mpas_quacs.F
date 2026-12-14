@@ -94,6 +94,10 @@ module mpas_quacs
                                       QUACS_STORAGE_BOOL    = 5
     integer(kind=c_int), parameter :: REAL_STORAGE = &
         merge(QUACS_STORAGE_FLOAT64, QUACS_STORAGE_FLOAT32, RKIND == R8KIND)
+
+    ! Fields for communicating simulation date/time to QUACS
+    character(len=20), parameter :: CLOCK_FIELDS(4) = [character(len=20) :: &
+        'quacs_year', 'quacs_month', 'quacs_day_of_year', 'quacs_second_of_day']
     
 #ifdef MPAS_USE_QUACS
     ! Interface with the `quacs_embed` C API
@@ -105,7 +109,8 @@ module mpas_quacs
         integer(kind=c_int) :: shape
         integer(kind=c_int) :: dtype
         integer(kind=c_int) :: permissions
-        integer(kind=c_int) :: transported ! o (False) or 1 (True)
+        integer(kind=c_int) :: transported ! 0 (False) or 1 (True)
+        integer(kind=c_int) :: extra_size  ! 0, the number of values, or -1 is MPAS chooses the size
     end type quacs_variable_c
 
     interface
@@ -140,13 +145,16 @@ module mpas_quacs
         end function quacs_set_grid_c
 
         function quacs_bind_variable_c(name, data, storage, column_stride, &
-            level_stride) bind(C, name='quacs_bind_variable') result(status)
+            level_stride, extra_stride, extra_size) bind(C, name='quacs_bind_variable') &
+            result(status)
             import :: c_char, c_int, c_int64_t, c_ptr
             character(kind=c_char), intent(in) :: name(*)
             type(c_ptr), value :: data
             integer(kind=c_int), value :: storage
             integer(kind=c_int64_t), value :: column_stride
             integer(kind=c_int64_t), value :: level_stride
+            integer(kind=c_int64_t), value :: extra_stride
+            integer(kind=c_int64_t), value :: extra_size
             integer(kind=c_int) :: status
         end function quacs_bind_variable_c
 
@@ -195,6 +203,7 @@ module mpas_quacs
         integer :: dtype
         logical :: owned
         logical :: transported
+        integer :: extra_size = 0
         integer(kind=c_intptr_t) :: address = 0
     end type quacs_variable
 
@@ -256,6 +265,7 @@ contains
             variables(i) % dtype = info % dtype
             variables(i) % owned = info % permissions == QUACS_OWN
             variables(i) % transported = info % transported == 1
+            variables(i) % extra_size = info % extra_size
             if (len(variables(i) % name) > ShortStrKIND) then
                 call mpas_log_write('The name of the QUACS variable '// &
                     variables(i) % name//' is too long for MPAS', &
@@ -310,6 +320,25 @@ contains
         call mpas_pool_add_subpool(block % structs, 'quacs', quacsPool)
         call mpas_pool_add_subpool(block % allStructs, 'quacs', quacsPool)
 
+        do i = 1, size(CLOCK_FIELDS)
+            newVar % name = trim(CLOCK_FIELDS(i))
+            newVar % units = '1'
+            newVar % description = 'Part of the current simulation time'
+            newVar % dimensions = ''
+            newVar % vartype = MPAS_VAR_INTEGER
+            call newVar % add_to_pool(block, quacsPool, block % packages, &
+                ierr=ierr)
+            if (ierr == MPAS_VAR_OK) then
+                call newVar % add_to_pool(block, block % allFields, &
+                    block % packages, ierr=ierr)
+            end if
+            if (ierr /= MPAS_VAR_OK) then
+                call mpas_log_write('Could not create the field '// &
+                    trim(CLOCK_FIELDS(i)), messageType=MPAS_LOG_ERR)
+                return
+            end if
+            call newVar % reset()
+        end do
         do i = 1, size(variables)
             if (.not. variables(i) % owned .or. variables(i) % transported) cycle
 
@@ -327,6 +356,19 @@ contains
             newVar % units = variables(i) % units
             newVar % description = variables(i) % description
             newVar % dimensions = mpas_dimensions(variables(i) % shape)
+            select case (variables(i) % extra_size)
+            case (0)
+            case (2)
+                newVar % dimensions = 'TWO '//newVar % dimensions
+            case (3)
+                newVar % dimensions = 'THREE '//newVar % dimensions
+            case default
+                call mpas_log_write('MPAS can only create the QUACS '// &
+                    'variable '//variables(i) % name//' with an extra '// &
+                    'dimension of 2 or 3 values', messageType=MPAS_LOG_ERR)
+                ierr = 1
+                return
+            end select
             newVar % hasTimeDimension = .true.
             newVar % isPersistent = .true.
             newVar % nTimeLevels = 1
@@ -376,6 +418,7 @@ contains
         if (.not. running) return
 
 #ifdef MPAS_USE_QUACS
+        call set_clock_fields(block)
         call bind_variables(block)
         call check(quacs_run_hook_c(label//c_null_char), &
             'running the hook '//label)
@@ -589,17 +632,21 @@ contains
         real(kind=RKIND), pointer :: real0d
         real(kind=RKIND), dimension(:), pointer :: real1d
         real(kind=RKIND), dimension(:,:), pointer :: real2d
+        real(kind=RKIND), dimension(:,:,:), pointer :: real3d
         real(kind=RKIND), dimension(:,:,:), pointer :: scalars
         integer, pointer :: int0d
         integer, dimension(:), pointer :: int1d
         integer, dimension(:,:), pointer :: int2d
+        integer, dimension(:,:,:), pointer :: int3d
         integer, pointer :: index_constituent
         type(c_ptr) :: location
+        character(len=:), allocatable :: dims
         integer(kind=c_intptr_t) :: address
         integer(kind=c_int) :: storage
         integer(kind=c_int64_t) :: value_size, column_stride, level_stride
-        integer :: ndims, nlevels
-        logical :: is_real
+        integer(kind=c_int64_t) :: extra_stride, extra_count
+        integer :: ndims, nlevels, rank
+        logical :: is_real, has_extra
 
         select case (variable % shape)
         case (QUACS_CELL)
@@ -628,13 +675,41 @@ contains
         location = c_null_ptr
         column_stride = 0
         level_stride = 0
+        extra_stride = 0
+        extra_count = 0
+        has_extra = variable % extra_size /= 0
+        rank = merge(ndims + 1, ndims, has_extra)
 
         call mpas_pool_get_field_info(block % allFields, variable % name, info)
 
         if (is_real .and. info % fieldType == MPAS_POOL_REAL &
-            .and. info % nDims == ndims) then
-
-            if (ndims == 0) then
+            .and. info % nDims == rank) then
+            if (has_extra .and. ndims == 1) then
+                call mpas_pool_get_array(block % allFields, variable % name, &
+                    real2d)
+                if (associated(real2d)) then
+                    if (size(real2d, 2) == nCells + 1) then
+                        location = c_loc(real2d(1,1))
+                        column_stride = value_size * size(real2d, 1)
+                        extra_stride = value_size
+                        extra_count = size(real2d, 1)
+                    end if
+                end if
+            else if (has_extra) then
+                call mpas_pool_get_array(block % allFields, variable % name, &
+                    real3d)
+                if (associated(real3d)) then
+                    if (size(real3d, 2) == nlevels &
+                        .and. size(real3d, 3) == nCells + 1) then
+                        location = c_loc(real3d(1,1,1))
+                        column_stride = value_size * size(real3d, 1) * &
+                            size(real3d, 2)
+                        level_stride = value_size * size(real3d, 1)
+                        extra_stride = value_size
+                        extra_count = size(real3d, 1)
+                    end if
+                end if
+            else if (ndims == 0) then
                 call mpas_pool_get_array(block % allFields, variable % name, &
                     real0d)
                 if (associated(real0d)) location = c_loc(real0d)
@@ -661,9 +736,33 @@ contains
             end if
 
         else if (.not. is_real .and. info % fieldType == MPAS_POOL_INTEGER &
-                .and. info % nDims == ndims) then
-
-            if (ndims == 0) then
+                .and. info % nDims == rank) then
+            if (has_extra .and. ndims == 1) then
+                call mpas_pool_get_array(block % allFields, variable % name, &
+                    int2d)
+                if (associated(int2d)) then
+                    if (size(int2d, 2) == nCells + 1) then
+                        location = c_loc(int2d(1,1))
+                        column_stride = value_size * size(int2d, 1)
+                        extra_stride = value_size
+                        extra_count = size(int2d, 1)
+                    end if
+                end if
+            else if (has_extra) then
+                call mpas_pool_get_array(block % allFields, variable % name, &
+                    int3d)
+                if (associated(int3d)) then
+                    if (size(int3d, 2) == nlevels &
+                        .and. size(int3d, 3) == nCells + 1) then
+                        location = c_loc(int3d(1,1,1))
+                        column_stride = value_size * size(int3d, 1) * &
+                            size(int3d, 2)
+                        level_stride = value_size * size(int3d, 1)
+                        extra_stride = value_size
+                        extra_count = size(int3d, 1)
+                    end if
+                end if
+            else if (ndims == 0) then
                 call mpas_pool_get_array(block % allFields, variable % name, &
                     int0d)
                 if (associated(int0d)) location = c_loc(int0d)
@@ -690,7 +789,7 @@ contains
             end if
 
         else if (is_real .and. info % fieldType == -1 &
-                .and. variable % shape == QUACS_CELL) then
+                .and. variable % shape == QUACS_CELL .and. .not. has_extra) then
 
             ! The variable is not a field, so it may be a constituent of scalars
             call mpas_pool_get_subpool(block % structs, 'state', state)
@@ -727,6 +826,8 @@ contains
         end if
 
         if (.not. c_associated(location)) then
+            dims = mpas_dimensions(variable % shape)
+            if (has_extra) dims = '<extra_dimension> '//dims
             if (variable % shape == QUACS_DOMAIN) then
                 call mpas_log_write('QUACS uses the variable '// &
                     variable % name//', which has one value for the whole '// &
@@ -737,13 +838,11 @@ contains
                 call mpas_log_write('QUACS uses the variable '// &
                     variable % name//', but MPAS has no real field or '// &
                     'constituent of scalars with that name and the '// &
-                    'dimensions "'//mpas_dimensions(variable % shape)//'"', &
-                    messageType=MPAS_LOG_CRIT)
+                    'dimensions "'//dims//'"', messageType=MPAS_LOG_CRIT)
             else
                 call mpas_log_write('QUACS uses the variable '// &
                     variable % name//', but MPAS has no integer field with '// &
-                    'that name and the dimensions "'// &
-                    mpas_dimensions(variable % shape)//'"', &
+                    'that name and the dimensions "'//dims//'"', &
                     messageType=MPAS_LOG_CRIT)
             end if
         end if
@@ -752,11 +851,45 @@ contains
         if (address == variable % address) return
 
         call check(quacs_bind_variable_c(variable % name//c_null_char, &
-            location, storage, column_stride, level_stride), &
-            'binding the variable '//variable % name)
+            location, storage, column_stride, level_stride, extra_stride, &
+            extra_count), 'binding the variable '//variable % name)
         variable % address = address
 
     end subroutine bind_variable
+
+
+    !-----------------------------------------------------------------------
+    !  routine update QUACS clock fields
+    !
+    !> \brief Updates fields used to communicate simulation date/time to 
+    !>        QUACS.
+    !
+    !-----------------------------------------------------------------------
+    subroutine set_clock_fields(block)
+
+        use mpas_derived_types, only : MPAS_Time_type, MPAS_NOW
+        use mpas_timekeeping, only : mpas_get_clock_time, mpas_get_time
+        use mpas_pool_routines, only : mpas_pool_get_array
+
+        ! Arguments
+        type(block_type), pointer :: block
+
+        ! Local variables
+        type(MPAS_Time_type) :: now
+        integer, pointer :: field
+        integer :: values(4), hour, minute, second, i, ierr
+
+        now = mpas_get_clock_time(block % domain % clock, MPAS_NOW, ierr)
+        call mpas_get_time(now, YYYY=values(1), MM=values(2), DoY=values(3), &
+            H=hour, M=minute, S=second, ierr=ierr)
+        values(4) = 3600 * hour + 60 * minute + second
+        do i = 1, size(CLOCK_FIELDS)
+            call mpas_pool_get_array(block % allFields, &
+                trim(CLOCK_FIELDS(i)), field)
+            field = values(i)
+        end do
+
+    end subroutine set_clock_fields
 
 
     !-----------------------------------------------------------------------

@@ -6,7 +6,7 @@ log at the end of a run.
 """
 
 from quacs import PerCell
-from quacs.conformance import VerticalOrderCheck, default_checks
+from quacs.conformance import ExtraDimensionCheck, VerticalOrderCheck, default_checks
 
 checks = default_checks()
 
@@ -16,10 +16,11 @@ class base_state_pressure(PerCell[float]):
     units = "Pa"
 
 vertical_order = VerticalOrderCheck(base_state_pressure, increases_upward=False)
+extra_dims = ExtraDimensionCheck(size=3)
 
 hooks = {
     "initial_conditions": [*checks],
-    "before_dynamics": [*checks, vertical_order],
+    "before_dynamics": [*checks, vertical_order, extra_dims],
 }
 
 names = {
