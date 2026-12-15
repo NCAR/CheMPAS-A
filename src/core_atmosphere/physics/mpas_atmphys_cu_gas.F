@@ -6,15 +6,18 @@
 !
 !=================================================================================================================
  module mpas_atmphys_cu_gas
- use mpas_kind_types,only: RKIND
+ use mpas_kind_types,only: RKIND,StrKIND
  use mpas_derived_types,only: block_type
+ use mpas_pool_routines,only: mpas_pool_get_config,mpas_pool_get_dimension
+ use mpas_log,only: mpas_log_write
  use mpas_atmphys_pbl_edmf,only: pbl_edmf_column
- use mpas_atmphys_tracer_column,only: transport_operator_valid
+ use mpas_atmphys_tracer_column,only: tracer_transport_check_capability,transport_operator_valid
  use mpas_atmphys_utilities,only: physics_error_fatal
 
  implicit none
  private
  public:: cu_gas_init,                        &
+          cu_gas_capability,                  &
           cu_gas_enabled,                     &
           cu_gas_active,                      &
           cu_gas_apply,                       &
@@ -31,8 +34,9 @@
           cu_gas_refresh_time
 
 
-!Convective transport of MICM gases. Not enabled until a convection scheme exports its plumes (cu_gas_enabled is
-!false). Interface used by mpas_atmphys_tracer_transport:
+!Convective transport of MICM gases, with config_micm_convective_transport. Supported for new Tiedtke at the default
+!convection interval with one OpenMP thread; convection off is a supported zero-transport case (cu_gas_capability).
+!Interface used by mpas_atmphys_tracer_transport:
 !   cu_gas_init(block,nTransport)   resolve the scheme and check capability, once after chemistry_init
 !   cu_gas_enabled()                true when convective gas transport can act in any column
 !   cu_gas_active(iCell)            true when the held operator acts in column iCell this step
@@ -61,6 +65,7 @@
 !of it has detrained. cu_gas_ntiedtke_plumes gives these dry plumes from new Tiedtke's moist exports.
 
 
+ logical,save:: enabled = .false.
  logical,dimension(:),allocatable,save:: mask_cache            ! (nCellsSolve)
  real(kind=RKIND),dimension(:,:,:),allocatable,save:: mu_cache ! (nVertLevels+1,nup,nCellsSolve) updraft flux
  real(kind=RKIND),dimension(:,:,:),allocatable,save:: eu_cache ! (nVertLevels,nup,nCellsSolve) its entrainment
@@ -92,13 +97,92 @@
  type(block_type),intent(in):: block
  integer,intent(in):: nTransport
 
+ logical,pointer:: requested
+ character(len=StrKIND),pointer:: convection_scheme,conv_interval
+ integer,pointer:: nThreads
+ integer,pointer:: nVertLevels,nCellsSolve
+ integer:: threads
+ logical:: supported
+ character(len=StrKIND):: reason
+
+ call cu_gas_finalize()
+
+ nullify(requested,convection_scheme,conv_interval,nThreads)
+ call mpas_pool_get_config(block%configs,'config_micm_convective_transport',requested)
+ call mpas_pool_get_config(block%configs,'config_convection_scheme'        ,convection_scheme)
+ call mpas_pool_get_config(block%configs,'config_conv_interval'            ,conv_interval)
+ if(.not.associated(requested)) return
+ if(.not.requested) return
+
+ if(nTransport == 0) then
+    call mpas_log_write('[transport] CU: config_micm_convective_transport is set but no MICM gas is transported; '// &
+                        'no-op')
+    return
+ endif
+
+!the resolved scheme (physics_namelist_check has replaced 'suite' before this runs):
+ call mpas_pool_get_dimension(block%dimensions,'nThreads',nThreads)
+ threads = 1
+ if(associated(nThreads)) threads = nThreads
+ call cu_gas_capability(convection_scheme,conv_interval,threads,supported,reason)
+ call tracer_transport_check_capability('CU',.true.,convection_scheme,supported,reason)
+ enabled = trim(convection_scheme) /= 'off'
+ if(enabled) call mpas_log_write('[transport] CU: '//trim(convection_scheme)//' gas operator refreshed at each '// &
+                                 'convection call (config_conv_interval = '//trim(conv_interval)//') and '// &
+                                 'applied every model step')
+!new Tiedtke exports one updraft and one downdraft per column.
+ if(enabled) then
+    call mpas_pool_get_dimension(block%dimensions,'nVertLevels',nVertLevels)
+    call mpas_pool_get_dimension(block%dimensions,'nCellsSolve',nCellsSolve)
+    call cu_gas_cache_setup(nVertLevels,nCellsSolve,nup=1,ndown=1)
+ endif
+
  end subroutine cu_gas_init
+
+!=================================================================================================================
+ pure subroutine cu_gas_capability(convection_scheme,conv_interval,nthreads,supported,reason)
+!=================================================================================================================
+!qualified convection configurations for MICM gas transport: new Tiedtke at the default convection interval
+!(config_conv_interval = 'none': the scheme runs every model step) with one OpenMP thread. Convection off is a
+!supported zero-transport case at any interval. Grell-Freitas is not qualified yet, and no other scheme has an
+!adapter. An unsupported scheme is reported before the interval, and the interval before the threads.
+ character(len=*),intent(in):: convection_scheme,conv_interval
+ integer,intent(in):: nthreads
+ logical,intent(out):: supported
+ character(len=*),intent(out):: reason
+
+ supported = .false.
+ reason    = ''
+ select case(trim(convection_scheme))
+    case('off')
+       supported = .true.
+    case('cu_ntiedtke')
+       supported = .true.
+    case('cu_grell_freitas')
+       reason = 'convective MICM gas transport is not qualified yet for this convection scheme (#41); '// &
+                'use cu_ntiedtke'
+    case default
+       reason = 'no MICM gas adapter for this convection scheme; use cu_ntiedtke'
+ end select
+
+ if(supported .and. trim(convection_scheme) /= 'off') then
+    if(trim(conv_interval) /= 'none') then
+       supported = .false.
+       reason    = 'convective MICM gas transport is not qualified yet at a convection interval other than the '// &
+                   'default (#41); set config_conv_interval = ''none'''
+    elseif(nthreads > 1) then
+       supported = .false.
+       reason    = 'OpenMP threading is not qualified for MICM gas transport; run with one thread'
+    endif
+ endif
+
+ end subroutine cu_gas_capability
 
 !=================================================================================================================
  logical function cu_gas_enabled()
 !=================================================================================================================
 
- cu_gas_enabled = .false.
+ cu_gas_enabled = enabled
 
  end function cu_gas_enabled
 
@@ -308,6 +392,7 @@
 !=================================================================================================================
 
  call cu_gas_cache_free()
+ enabled          = .false.
  refresh_age      = -1
  refresh_time     = -1._RKIND
  refresh_interval = 0._RKIND

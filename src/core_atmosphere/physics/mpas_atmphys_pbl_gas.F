@@ -60,7 +60,9 @@
 !config_mynn_edmf_dd); PBL off is a supported zero-transport case. With MYNN's mass-flux scheme the driver also
 !stores each updraft's and downdraft's dry mass flux and mass-consistent entrainment
 !(pbl_gas_cache_store_mynn_plumes), and pbl_gas_apply follows the diffusion with the plume transport of
-!mpas_atmphys_pbl_edmf, rebuilt from the post-chemistry gases. Any config_pbl_interval is supported.
+!mpas_atmphys_pbl_edmf, rebuilt from the post-chemistry gases. Any config_pbl_interval is supported. With
+!parameterized convection active, an active PBL scheme is supported only as YSU with new Tiedtke, with
+!config_micm_convective_transport on (pbl_gas_capability).
 
 
  logical,save:: enabled = .false.
@@ -90,18 +92,20 @@
  type(block_type),intent(in):: block
  integer,intent(in):: nTransport
 
- logical,pointer:: requested
+ logical,pointer:: requested,cu_requested
  character(len=StrKIND),pointer:: pbl_scheme,sfclayer_scheme,pbl_interval,convection_scheme
  integer,pointer:: mynn_edmf,mynn_edmf_dd,nThreads
  integer,pointer:: nVertLevels,nCellsSolve
  integer:: edmf,edmf_dd,threads
- logical:: supported
+ logical:: supported,cu_transport
  character(len=StrKIND):: reason
 
  call pbl_gas_finalize()
 
- nullify(requested,pbl_scheme,sfclayer_scheme,pbl_interval,convection_scheme,mynn_edmf,mynn_edmf_dd,nThreads)
+ nullify(requested,cu_requested,pbl_scheme,sfclayer_scheme,pbl_interval,convection_scheme,mynn_edmf,mynn_edmf_dd, &
+         nThreads)
  call mpas_pool_get_config(block%configs,'config_micm_pbl_transport',requested)
+ call mpas_pool_get_config(block%configs,'config_micm_convective_transport',cu_requested)
  call mpas_pool_get_config(block%configs,'config_pbl_scheme'        ,pbl_scheme)
  call mpas_pool_get_config(block%configs,'config_sfclayer_scheme'   ,sfclayer_scheme)
  call mpas_pool_get_config(block%configs,'config_pbl_interval'      ,pbl_interval)
@@ -118,13 +122,16 @@
 
  edmf    = 0
  edmf_dd = 0
+ cu_transport = .false.
  if(associated(mynn_edmf)   ) edmf    = mynn_edmf
  if(associated(mynn_edmf_dd)) edmf_dd = mynn_edmf_dd
+ if(associated(cu_requested)) cu_transport = cu_requested
 !the resolved schemes (physics_namelist_check has replaced 'suite' before this runs):
  call mpas_pool_get_dimension(block%dimensions,'nThreads',nThreads)
  threads = 1
  if(associated(nThreads)) threads = nThreads
- call pbl_gas_capability(pbl_scheme,sfclayer_scheme,pbl_interval,convection_scheme,threads,supported,reason)
+ call pbl_gas_capability(pbl_scheme,sfclayer_scheme,pbl_interval,convection_scheme,cu_transport,threads, &
+                         supported,reason)
  call tracer_transport_check_capability('PBL',.true.,pbl_scheme,supported,reason)
  enabled = trim(pbl_scheme) /= 'off'
  if(enabled) call mpas_log_write('[transport] PBL: gas operator refreshed at each PBL call (config_pbl_interval = '// &
@@ -153,15 +160,18 @@
  end subroutine pbl_gas_init
 
 !=================================================================================================================
- pure subroutine pbl_gas_capability(pbl_scheme,sfclayer_scheme,pbl_interval,convection_scheme,nthreads,supported, &
-                                     reason)
+ pure subroutine pbl_gas_capability(pbl_scheme,sfclayer_scheme,pbl_interval,convection_scheme,cu_transport, &
+                                     nthreads,supported,reason)
 !=================================================================================================================
 !qualified PBL configurations for MICM gas transport: YSU and MYNN in every mass-flux mode, at any
 !PBL interval (the held operator is applied every step, pbl_gas_begin_step). pbl_interval is accepted
-!so interval-specific restrictions can be stated here; none is needed today. Qualified for convection-resolving
-!configurations: parameterized convection does not carry MICM gases until #41, and
-!OpenMP threading of the transport is not qualified.
+!so interval-specific restrictions can be stated here; none is needed today. With parameterized convection
+!active, an active PBL scheme is qualified only as YSU with new Tiedtke, and only when the gases are also
+!convected (cu_transport, config_micm_convective_transport), so that no gas is mixed by the PBL scheme and left
+!unconvected where the meteorology is convected; an unqualified pair is reported before the convective option,
+!which would not make it supported. OpenMP threading of the transport is not qualified.
  character(len=*),intent(in):: pbl_scheme,sfclayer_scheme,pbl_interval,convection_scheme
+ logical,intent(in):: cu_transport
  integer,intent(in):: nthreads
  logical,intent(out):: supported
  character(len=*),intent(out):: reason
@@ -183,10 +193,16 @@
     if(trim(sfclayer_scheme) == 'off') then
        supported = .false.
        reason    = 'an active PBL scheme requires a surface layer scheme'
-    elseif(trim(convection_scheme) /= 'off') then
+    elseif(trim(convection_scheme) /= 'off' .and. &
+           .not.(trim(pbl_scheme) == 'bl_ysu' .and. trim(convection_scheme) == 'cu_ntiedtke')) then
        supported = .false.
-       reason    = 'parameterized convection does not transport MICM gases yet (#41); set '// &
-                   'config_convection_scheme = ''off'' (convection-resolving configurations)'
+       reason    = 'this PBL and convection scheme pair is not qualified yet for MICM gas transport (#41); '// &
+                   'use bl_ysu with cu_ntiedtke, or set config_convection_scheme = ''off'' '// &
+                   '(convection-resolving configurations)'
+    elseif(trim(convection_scheme) /= 'off' .and. .not.cu_transport) then
+       supported = .false.
+       reason    = 'parameterized convection is active but convective MICM gas transport is off; '// &
+                   'set config_micm_convective_transport = .true.'
     elseif(nthreads > 1) then
        supported = .false.
        reason    = 'OpenMP threading is not qualified for MICM gas transport; run with one thread'
