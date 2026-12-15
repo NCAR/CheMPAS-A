@@ -20,6 +20,7 @@
           cu_gas_apply,              &
           cu_gas_finalize,           &
           cu_gas_operator,           &
+          cu_gas_ntiedtke_plumes,    &
           cu_gas_cache_setup,        &
           cu_gas_cache_store_column, &
           cu_gas_cache_refreshed,    &
@@ -51,7 +52,7 @@
 !   Eu(k) = Mu(k+1) - Mu(k) + Du(k),   Ed(k) = Nd(k) - Nd(k+1) + Dd(k),
 !
 !which is the form mpas_atmphys_pbl_edmf transports: a plume is rooted where its flux starts and ends where all
-!of it has detrained.
+!of it has detrained. cu_gas_ntiedtke_plumes gives these dry plumes from new Tiedtke's moist exports.
 
 
  logical,dimension(:),allocatable,save:: mask_cache            ! (nCellsSolve)
@@ -269,6 +270,133 @@
  endif
 
  end subroutine cu_gas_operator
+
+!=================================================================================================================
+ pure subroutine cu_gas_ntiedtke_plumes(mfu,mfd,detru,detrd,qtu,qtd,qv,Mu,Du,Nd,Dd,nclosed,ok)
+!=================================================================================================================
+!one column of new Tiedtke's final plumes, as cu_ntiedtke_driver exports them, as the dry updraft and downdraft
+!that cu_gas_operator takes. The inputs hold one value for each layer k = 1..nz from the ground: fluxes and plume
+!water on the top face of layer k (face k+1), the updraft's detrainment in layer k and the downdraft's in layer
+!k+1. The scheme's fluxes are moist air over total-pressure layers, whose mass is m_d*(1+qv). Its plume water is
+!specific (kg per kg of moist air); qv is the environment's vapor mixing ratio (kg per kg of dry air).
+!
+!The moist faces are Mm(k+1) = mfu(k) and Nm(k+1) = -mfd(k), with Mm(1) = Nm(1) = 0, and the moist detrainment
+!Dum(k) = detru(k) and Ddm(k) = detrd(k-1), with Ddm(1) = Nm(2): what reaches the top face of layer 1 detrains
+!there. As in the scheme's own closure, each detrainment is raised until its plume's moist entrainment by
+!continuity is not negative,
+!
+!   Dum(k) = max(Dum(k), Mm(k) - Mm(k+1)),   Ddm(k) = max(Ddm(k), Nm(k+1) - Nm(k)),
+!   Eum(k) = Mm(k+1) - Mm(k) + Dum(k),       Edm(k) = Nm(k) - Nm(k+1) + Ddm(k),
+!
+!and nclosed counts the detrainments, of either plume, raised by more than 1e-12 times the column's largest flux.
+!Air crossing a face carries the dry fraction of the plume there, fu = 1 - qtu or fd = 1 - qtd (1 on a face
+!without flux); entrained air carries the environment's, fe = 1/(1+qv); detrained air carries the plume's on the
+!face it leaves through, fuo(k) = fu(k+1) and fdo(k) = fd(k), or the plume's other face where that one has no
+!flux. Then
+!
+!   Mu(k) = fu(k)*Mm(k),   Nd(k) = fd(k)*Nm(k),
+!   Du(k) = fuo(k)*Dum(k) + max(0, fe(k)*Eum(k) - fuo(k)*Dum(k) - (Mu(k+1) - Mu(k))),
+!   Dd(k) = fdo(k)*Ddm(k) + max(0, fe(k)*Edm(k) - fdo(k)*Ddm(k) - (Nd(k) - Nd(k+1))).
+!
+!The max terms reconcile dry continuity: cu_gas_operator then finds Eu(k) = max(fe*Eum, Mu(k+1) - Mu(k) +
+!fuo*Dum) >= 0, and likewise Ed(k). The water a plume gains or loses between its faces appears as dry
+!detrainment or entrainment of that size, never as a negative rate.
+!
+!ok is false, nclosed is 0 and the outputs are zero unless the seven inputs have one size nz >= 1 and the
+!outputs match it with one plume; mfu, mfd, detru, detrd and qv are finite, mfu >= 0, mfd <= 0, detru >= 0,
+!detrd >= 0 and qv >= 0; mfu(nz) = mfd(nz) = detrd(nz) = 0; and qtu (qtd) is finite and in [0,1) wherever
+!mfu > 0 (mfd < 0). Plume water is read only on faces with flux.
+ use,intrinsic:: ieee_arithmetic,only: ieee_is_finite
+ real(kind=RKIND),intent(in),dimension(:):: mfu     ! (nz) updraft moist mass flux, upward, >= 0 [kg m-2 s-1]
+ real(kind=RKIND),intent(in),dimension(:):: mfd     ! (nz) downdraft moist mass flux, upward, <= 0 [kg m-2 s-1]
+ real(kind=RKIND),intent(in),dimension(:):: detru   ! (nz) updraft moist detrainment in layer k [kg m-2 s-1]
+ real(kind=RKIND),intent(in),dimension(:):: detrd   ! (nz) downdraft moist detrainment in layer k+1 [kg m-2 s-1]
+ real(kind=RKIND),intent(in),dimension(:):: qtu     ! (nz) updraft vapor plus condensate, specific [kg/kg]
+ real(kind=RKIND),intent(in),dimension(:):: qtd     ! (nz) downdraft vapor, specific [kg/kg]
+ real(kind=RKIND),intent(in),dimension(:):: qv      ! (nz) environment's vapor mixing ratio in layer k [kg/kg]
+ real(kind=RKIND),intent(out),dimension(:,:):: Mu   ! (nz+1,1) updraft dry mass flux, upward [kg m-2 s-1]
+ real(kind=RKIND),intent(out),dimension(:,:):: Du   ! (nz,1) updraft dry detrainment [kg m-2 s-1]
+ real(kind=RKIND),intent(out),dimension(:,:):: Nd   ! (nz+1,1) downdraft dry mass flux, downward [kg m-2 s-1]
+ real(kind=RKIND),intent(out),dimension(:,:):: Dd   ! (nz,1) downdraft dry detrainment [kg m-2 s-1]
+ integer,intent(out):: nclosed
+ logical,intent(out):: ok
+
+ real(kind=RKIND),parameter:: roundoff = 1.e-12_RKIND
+ real(kind=RKIND),dimension(size(mfu)+1):: Mm,Nm   ! moist fluxes on faces [kg m-2 s-1]
+ real(kind=RKIND),dimension(size(mfu)+1):: fu,fd   ! plume dry fractions on faces
+ real(kind=RKIND),dimension(size(mfu)):: Dum,Ddm   ! moist detrainment in layers [kg m-2 s-1]
+ real(kind=RKIND),dimension(size(mfu)):: Eum,Edm   ! moist entrainment in layers [kg m-2 s-1]
+ real(kind=RKIND):: fe,fuo,fdo,raised,tol
+ integer:: k,nz
+
+ nz = size(mfu)
+ Mu(:,:) = 0._RKIND
+ Du(:,:) = 0._RKIND
+ Nd(:,:) = 0._RKIND
+ Dd(:,:) = 0._RKIND
+ nclosed = 0
+ ok = nz >= 1 .and. size(mfd) == nz .and. size(detru) == nz .and. size(detrd) == nz .and. size(qtu) == nz .and. &
+      size(qtd) == nz .and. size(qv) == nz
+ if(ok) ok = size(Mu,1) == nz+1 .and. size(Du,1) == nz .and. size(Nd,1) == nz+1 .and. size(Dd,1) == nz .and. &
+             size(Mu,2) == 1 .and. size(Du,2) == 1 .and. size(Nd,2) == 1 .and. size(Dd,2) == 1
+ if(ok) ok = all(ieee_is_finite(mfu)) .and. all(ieee_is_finite(mfd)) .and. all(ieee_is_finite(detru)) .and. &
+             all(ieee_is_finite(detrd)) .and. all(ieee_is_finite(qv))
+ if(ok) ok = all(mfu >= 0._RKIND) .and. all(mfd <= 0._RKIND) .and. all(detru >= 0._RKIND) .and. &
+             all(detrd >= 0._RKIND) .and. all(qv >= 0._RKIND)
+ if(ok) ok = mfu(nz) == 0._RKIND .and. mfd(nz) == 0._RKIND .and. detrd(nz) == 0._RKIND
+ do k = 1, nz
+    if(.not.ok) exit
+    if(mfu(k) > 0._RKIND) then
+       ok = ieee_is_finite(qtu(k))
+       if(ok) ok = qtu(k) >= 0._RKIND .and. qtu(k) < 1._RKIND
+    endif
+    if(.not.ok) exit
+    if(mfd(k) < 0._RKIND) then
+       ok = ieee_is_finite(qtd(k))
+       if(ok) ok = qtd(k) >= 0._RKIND .and. qtd(k) < 1._RKIND
+    endif
+ enddo
+ if(.not.ok) return
+
+!moist faces and detrainment, closed by the scheme's rule (abs gives -mfd without a negative zero)
+ Mm(1) = 0._RKIND
+ Nm(1) = 0._RKIND
+ Mm(2:nz+1) = mfu(:)
+ Nm(2:nz+1) = abs(mfd(:))
+ Ddm(1) = Nm(2)
+ Ddm(2:nz) = detrd(1:nz-1)
+ tol = roundoff*max(maxval(Mm),maxval(Nm))
+ do k = 1, nz
+    raised = max(detru(k),Mm(k)-Mm(k+1))
+    if(raised-detru(k) > tol) nclosed = nclosed + 1
+    Dum(k) = raised
+    raised = max(Ddm(k),Nm(k+1)-Nm(k))
+    if(raised-Ddm(k) > tol) nclosed = nclosed + 1
+    Ddm(k) = raised
+ enddo
+ Eum(:) = Mm(2:nz+1) - Mm(1:nz) + Dum(:)
+ Edm(:) = Nm(1:nz) - Nm(2:nz+1) + Ddm(:)
+
+!dry fractions of the plumes on faces with flux, dry fluxes, and dry detrainment that closes dry continuity
+ fu(:) = 1._RKIND
+ fd(:) = 1._RKIND
+ do k = 1, nz
+    if(mfu(k) > 0._RKIND) fu(k+1) = 1._RKIND - qtu(k)
+    if(mfd(k) < 0._RKIND) fd(k+1) = 1._RKIND - qtd(k)
+ enddo
+ Mu(:,1) = fu(:)*Mm(:)
+ Nd(:,1) = fd(:)*Nm(:)
+ do k = 1, nz
+    fe = 1._RKIND/(1._RKIND+qv(k))
+    fuo = fu(k)
+    if(Mm(k+1) > 0._RKIND) fuo = fu(k+1)
+    fdo = fd(k+1)
+    if(Nm(k) > 0._RKIND) fdo = fd(k)
+    Du(k,1) = fuo*Dum(k) + max(0._RKIND,fe*Eum(k)-fuo*Dum(k)-(Mu(k+1,1)-Mu(k,1)))
+    Dd(k,1) = fdo*Ddm(k) + max(0._RKIND,fe*Edm(k)-fdo*Ddm(k)-(Nd(k,1)-Nd(k+1,1)))
+ enddo
+
+ end subroutine cu_gas_ntiedtke_plumes
 
 !=================================================================================================================
  end module mpas_atmphys_cu_gas
