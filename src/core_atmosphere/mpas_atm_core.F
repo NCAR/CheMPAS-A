@@ -213,9 +213,6 @@ module atm_core
          block => domain % blocklist
          do while (associated(block))
             call mpas_pool_get_subpool(block % structs, 'state', state)
-#ifdef DO_CHEMISTRY
-            call chemistry_set_initial_conditions(block)
-#endif
             call mpas_pool_initialize_time_levels(state)
             block => block % next
          end do
@@ -260,6 +257,15 @@ module atm_core
          call mpas_pool_get_subpool(block % structs, 'state', state)
 
          call atm_mpas_init_block(domain % dminfo, domain % streamManager, block, mesh, dt)
+
+#ifdef DO_CHEMISTRY
+         ! The chemistry sets its initial conditions once the model state is complete,
+         ! so that it can use the air density, temperature and pressure.
+         if (.not. config_do_restart) then
+            call chemistry_set_initial_conditions(block)
+            call mpas_pool_initialize_time_levels(state)
+         end if
+#endif
 
          call mpas_pool_get_array(state, 'xtime', xtime, 1)
          xtime = startTimeStamp

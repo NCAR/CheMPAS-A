@@ -23,6 +23,6 @@ hooks = {
     "before_dynamics": [*checks, vertical_order, extra_dims],
 }
 
-names = {
+mapping = {
     base_state_pressure: "pressure_base",
 }
