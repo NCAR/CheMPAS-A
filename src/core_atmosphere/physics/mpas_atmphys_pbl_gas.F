@@ -12,7 +12,7 @@
  use mpas_log,only: mpas_log_write
  use mpas_atmphys_pbl_diffusion,only: pbl_diffuse_column
  use mpas_atmphys_pbl_edmf,only: pbl_edmf_updraft_fluxes,pbl_edmf_downdraft_fluxes,pbl_edmf_column
- use mpas_atmphys_tracer_column,only: tracer_transport_check_capability
+ use mpas_atmphys_tracer_column,only: tracer_transport_check_capability,transport_operator_valid
  use mpas_atmphys_utilities,only: physics_error_fatal
  use bl_mynn,only: mynn_edmf_nup,mynn_edmf_ndown
 
@@ -445,16 +445,12 @@
 !=================================================================================================================
  pure logical function pbl_gas_operator_valid(age,dt,interval)
 !=================================================================================================================
-!true when an operator refreshed age model steps ago (age 0: this step) may still be applied with time step dt:
-!it covers [refresh, refresh + interval), so age*dt < interval. The pbl alarm rings at the first step at or
-!after each interval, so the largest age reached is ceiling(interval/dt)-1. The relative margin keeps a step
-!that lands on the next refresh time stale despite rounding.
+!true when an operator refreshed age model steps ago (age 0: this step) may still be applied with time step dt
+!within the PBL interval (transport_operator_valid).
  integer,intent(in):: age
  real(kind=RKIND),intent(in):: dt,interval
 
- pbl_gas_operator_valid = age >= 0
- if(pbl_gas_operator_valid) &
-    pbl_gas_operator_valid = real(age,kind=RKIND)*dt < interval*(1._RKIND-1.e-10_RKIND)
+ pbl_gas_operator_valid = transport_operator_valid(age,dt,interval)
 
  end function pbl_gas_operator_valid
 

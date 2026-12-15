@@ -14,7 +14,8 @@
  use mpas_atmphys_tracer_column,only: transport_budget_t,budget_reset,budget_accumulate,column_dry_mass
  use mpas_atmphys_pbl_gas,only: pbl_gas_init,pbl_gas_enabled,pbl_gas_active,pbl_gas_apply,pbl_gas_finalize, &
                                 pbl_gas_begin_step,pbl_gas_refresh_time
- use mpas_atmphys_cu_gas ,only: cu_gas_init ,cu_gas_enabled ,cu_gas_active ,cu_gas_apply ,cu_gas_finalize
+ use mpas_atmphys_cu_gas ,only: cu_gas_init ,cu_gas_enabled ,cu_gas_active ,cu_gas_apply ,cu_gas_finalize, &
+                                cu_gas_begin_step,cu_gas_refresh_time
 
  implicit none
  private
@@ -239,8 +240,9 @@
 
  pbl_any = pbl_gas_enabled()
  cu_any  = cu_gas_enabled()
-!the held PBL operator must be current for this step (it stops the model otherwise):
+!the held PBL and convective operators must be current for this step (each stops the model otherwise):
  if(pbl_any) call pbl_gas_begin_step(dt)
+ if(cu_any ) call cu_gas_begin_step (dt)
  allocate(q0(nTransport,nVertLevels),q1(nTransport,nVertLevels),q2(nTransport,nVertLevels))
 
  do iCell = 1, nCellsSolve
@@ -275,6 +277,11 @@
  if(pbl_any) then
     do n = 1, nTransport
        bud_pbl(n)%refresh_time = pbl_gas_refresh_time()
+    enddo
+ endif
+ if(cu_any) then
+    do n = 1, nTransport
+       bud_cu(n)%refresh_time = cu_gas_refresh_time()
     enddo
  endif
 

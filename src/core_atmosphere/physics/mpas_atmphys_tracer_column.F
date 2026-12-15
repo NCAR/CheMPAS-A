@@ -16,6 +16,7 @@
           column_flux_divergence,  &
           column_species_mass,     &
           relative_mass_residual,  &
+          transport_operator_valid, &
           transport_budget_t,      &
           budget_reset,            &
           budget_accumulate,       &
@@ -115,6 +116,22 @@
  relative_mass_residual = abs(mass_after-mass_before)/norm
 
  end function relative_mass_residual
+
+!=================================================================================================================
+ pure logical function transport_operator_valid(age,dt,interval)
+!=================================================================================================================
+!true when a held operator refreshed age model steps ago (age 0: this step) may still be applied with time step
+!dt: it covers [refresh, refresh + interval), so age*dt < interval. A physics alarm rings at the first step at or
+!after each interval, so the largest age reached is ceiling(interval/dt)-1. The relative margin keeps a step
+!that lands on the next refresh time stale despite rounding.
+ integer,intent(in):: age
+ real(kind=RKIND),intent(in):: dt,interval
+
+ transport_operator_valid = age >= 0
+ if(transport_operator_valid) &
+    transport_operator_valid = real(age,kind=RKIND)*dt < interval*(1._RKIND-1.e-10_RKIND)
+
+ end function transport_operator_valid
 
 !=================================================================================================================
  pure subroutine budget_reset(b)
