@@ -20,6 +20,7 @@
  use module_cu_kfeta
  use module_cu_tiedtke
  use module_cu_ntiedtke,only: cu_ntiedtke_driver
+ use mpas_atmphys_cu_gas,only: cu_gas_enabled,cu_gas_cache_store_ntiedtke_column
 
  implicit none
  private
@@ -29,6 +30,12 @@
           driver_convection,       &
           update_convection_step1, &
           update_convection_step2
+
+!new Tiedtke's final plumes for MICM gas transport (convection type, updraft and downdraft mass flux and
+!detrainment, plume water), allocated only when convective gas transport is enabled (unallocated arrays are passed
+!as absent optional arguments, and the scheme then exports nothing):
+ integer,dimension(:,:),allocatable:: ktype_gas_p
+ real(kind=RKIND),dimension(:,:,:),allocatable:: mfu_gas_p,mfd_gas_p,detru_gas_p,detrd_gas_p,qtu_gas_p,qtd_gas_p
 
 
 !MPAS driver for parameterization of convection.
@@ -244,6 +251,15 @@
              if(.not.allocated(dx_p)     ) allocate(dx_p(ims:ime,jms:jme)             )
              if(.not.allocated(rqvften_p)) allocate(rqvften_p(ims:ime,kms:kme,jms:jme))
              if(.not.allocated(rthften_p)) allocate(rthften_p(ims:ime,kms:kme,jms:jme))
+             if(cu_gas_enabled()) then
+                if(.not.allocated(ktype_gas_p)) allocate(ktype_gas_p(ims:ime,jms:jme)        )
+                if(.not.allocated(mfu_gas_p)  ) allocate(mfu_gas_p(ims:ime,kms:kme,jms:jme)  )
+                if(.not.allocated(mfd_gas_p)  ) allocate(mfd_gas_p(ims:ime,kms:kme,jms:jme)  )
+                if(.not.allocated(detru_gas_p)) allocate(detru_gas_p(ims:ime,kms:kme,jms:jme))
+                if(.not.allocated(detrd_gas_p)) allocate(detrd_gas_p(ims:ime,kms:kme,jms:jme))
+                if(.not.allocated(qtu_gas_p)  ) allocate(qtu_gas_p(ims:ime,kms:kme,jms:jme)  )
+                if(.not.allocated(qtd_gas_p)  ) allocate(qtd_gas_p(ims:ime,kms:kme,jms:jme)  )
+             endif
 
              do i = its,ite
              do k = kts,kte
@@ -346,6 +362,13 @@
              if(allocated(dx_p)     ) deallocate(dx_p)
              if(allocated(rqvften_p)) deallocate(rqvften_p)
              if(allocated(rthften_p)) deallocate(rthften_p)
+             if(allocated(ktype_gas_p)) deallocate(ktype_gas_p)
+             if(allocated(mfu_gas_p)  ) deallocate(mfu_gas_p  )
+             if(allocated(mfd_gas_p)  ) deallocate(mfd_gas_p  )
+             if(allocated(detru_gas_p)) deallocate(detru_gas_p)
+             if(allocated(detrd_gas_p)) deallocate(detrd_gas_p)
+             if(allocated(qtu_gas_p)  ) deallocate(qtu_gas_p  )
+             if(allocated(qtd_gas_p)  ) deallocate(qtd_gas_p  )
 
           case default
 
@@ -600,12 +623,17 @@
              xls      = xls        , xlv         = xlv         ,                     &
              rd       = R_d        , rv          = R_v         ,                     &
              cp       = cp         ,                                                 &
+             ktype_gas = ktype_gas_p , mfu_gas   = mfu_gas_p   ,                     &
+             mfd_gas   = mfd_gas_p   , detru_gas = detru_gas_p ,                     &
+             detrd_gas = detrd_gas_p , qtu_gas   = qtu_gas_p   ,                     &
+             qtd_gas   = qtd_gas_p   ,                                               &
              errmsg   = errmsg     , errflg      = errflg      ,                     &
              ids = ids , ide = ide , jds = jds , jde = jde , kds = kds , kde = kde , &
              ims = ims , ime = ime , jms = jms , jme = jme , kms = kds , kme = kme , &
              its = its , ite = ite , jts = jts , jte = jte , kts = kts , kte = kte   &
                               )
        call mpas_timer_stop('cu_ntiedtke')
+       if(cu_gas_enabled()) call cu_gas_store_ntiedtke(its,ite)
 
     case default
 
@@ -1097,6 +1125,35 @@
  enddo
 
  end subroutine update_convection_step2
+
+!=================================================================================================================
+ subroutine cu_gas_store_ntiedtke(its,ite)
+!=================================================================================================================
+!hand this convection call's new Tiedtke plumes to the MICM gas convective transport, per owned column, with the
+!water vapor mixing ratio qv_p that the scheme received. An invalid export stops the model and names the column by
+!its local cell index on this rank.
+ integer,intent(in):: its,ite
+ character(len=StrKIND):: cell
+ logical:: ok
+ integer:: i,j
+
+ do j = jts,jte
+ do i = its,ite
+    call cu_gas_cache_store_ntiedtke_column(i,ktype_gas_p(i,j),mfu_gas_p(i,kts:kte,j),mfd_gas_p(i,kts:kte,j), &
+                                            detru_gas_p(i,kts:kte,j),detrd_gas_p(i,kts:kte,j),                 &
+                                            qtu_gas_p(i,kts:kte,j),qtd_gas_p(i,kts:kte,j),qv_p(i,kts:kte,j),ok)
+    if(.not.ok) then
+       write(cell,'(i0)') i
+       call physics_error_fatal('[transport] CU: invalid new Tiedtke plumes for MICM gases in local cell '// &
+                                trim(cell)//' of this rank (non-finite or wrongly signed flux, detrainment or '// &
+                                'humidity, flux or downdraft detrainment at the model top, plume water outside '// &
+                                '[0,1) on a face with flux, detrainment outside the plume, or negative '// &
+                                'entrainment)')
+    endif
+ enddo
+ enddo
+
+ end subroutine cu_gas_store_ntiedtke
 
 !=================================================================================================================
  end module mpas_atmphys_driver_convection

@@ -114,6 +114,7 @@ mpas_atmphys_driver.o: \
 	mpas_atmphys_driver_sfclayer.o \
 	mpas_atmphys_driver_oml.o \
 	mpas_atmphys_constants.o \
+	mpas_atmphys_cu_gas.o \
 	mpas_atmphys_interface.o \
 	mpas_atmphys_pbl_gas.o \
 	mpas_atmphys_sfc_diagnostics.o \
@@ -126,6 +127,7 @@ mpas_atmphys_driver_cloudiness.o: \
 
 mpas_atmphys_driver_convection.o: \
 	mpas_atmphys_constants.o \
+	mpas_atmphys_cu_gas.o \
 	mpas_atmphys_utilities.o \
 	mpas_atmphys_vars.o
 
