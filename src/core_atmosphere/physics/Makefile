@@ -5,6 +5,7 @@ COREDEF = -Dmpas
 endif
 
 all:
+	./apply_mmm_patches.sh --revert
 	./../tools/manage_externals/checkout_externals --externals ./../Externals.cfg
 	$(MAKE) lookup_tables core_physics_init core_physics_mmm core_UGWP core_physics_wrf core_physics_noahmp core_physics
 
@@ -50,6 +51,12 @@ OBJS = \
 	mpas_atmphys_rrtmg_swinit.o        \
 	mpas_atmphys_sfc_diagnostics.o     \
 	mpas_atmphys_todynamics.o          \
+	mpas_atmphys_tracer_column.o       \
+	mpas_atmphys_pbl_diffusion.o       \
+	mpas_atmphys_pbl_edmf.o            \
+	mpas_atmphys_pbl_gas.o             \
+	mpas_atmphys_cu_gas.o              \
+	mpas_atmphys_tracer_transport.o    \
 	mpas_atmphys_update_surface.o      \
 	mpas_atmphys_update.o              \
 	mpas_atmphys_vars.o
@@ -58,6 +65,7 @@ lookup_tables:
 	./checkout_data_files.sh
 
 core_physics_mmm: core_physics_init
+	./apply_mmm_patches.sh
 	(cd physics_mmm; $(MAKE) -f Makefile.mpas all)
 
 core_UGWP: core_physics_init
@@ -107,6 +115,7 @@ mpas_atmphys_driver.o: \
 	mpas_atmphys_driver_oml.o \
 	mpas_atmphys_constants.o \
 	mpas_atmphys_interface.o \
+	mpas_atmphys_pbl_gas.o \
 	mpas_atmphys_sfc_diagnostics.o \
 	mpas_atmphys_update.o \
 	mpas_atmphys_vars.o
@@ -148,6 +157,7 @@ mpas_atmphys_driver_oml.o: \
 
 mpas_atmphys_driver_pbl.o: \
 	mpas_atmphys_constants.o \
+	mpas_atmphys_pbl_gas.o \
 	mpas_atmphys_vars.o
 
 mpas_atmphys_driver_radiation_lw.o: \
@@ -235,7 +245,25 @@ mpas_atmphys_sfc_diagnostics.o: \
 
 mpas_atmphys_todynamics.o: \
 	mpas_atmphys_constants.o \
+	mpas_atmphys_tracer_transport.o \
 	mpas_atmphys_vars.o
+
+mpas_atmphys_tracer_column.o: \
+	mpas_atmphys_utilities.o
+
+mpas_atmphys_pbl_gas.o: \
+	mpas_atmphys_pbl_diffusion.o \
+	mpas_atmphys_pbl_edmf.o \
+	mpas_atmphys_utilities.o \
+	mpas_atmphys_tracer_column.o
+
+mpas_atmphys_cu_gas.o: \
+	mpas_atmphys_tracer_column.o
+
+mpas_atmphys_tracer_transport.o: \
+	mpas_atmphys_cu_gas.o \
+	mpas_atmphys_pbl_gas.o \
+	mpas_atmphys_tracer_column.o
 
 mpas_atmphys_update_surface.o: \
 	mpas_atmphys_date_time.o \
