@@ -27,6 +27,8 @@
                 ,grav,xlf,xls,xlv,rd,rv,cp               &
                 ,rthcuten,rqvcuten,rqccuten,rqicuten     &
                 ,rucuten,rvcuten                         &
+                ,ktype_gas,mfu_gas,mfd_gas,detru_gas     &
+                ,detrd_gas,qtu_gas,qtd_gas               &
                 ,ids,ide,jds,jde,kds,kde                 &
                 ,ims,ime,jms,jme,kms,kme                 &
                 ,its,ite,jts,jte,kts,kte                 &
@@ -132,8 +134,29 @@
  character(len=*),intent(out):: errmsg
  integer,intent(out):: errflg
 
+!--- optional output arguments, all present or none: the scheme's final plumes, for the convective transport
+!    of gases. Index k holds the scheme's value at its level kte+kts-k, flipped as tf is, with no other change.
+!    The mass fluxes are of moist air, and the plume contents are specific (kg per kg of moist air).
+!-- ktype_gas   convection type: 0 none, 1 deep, 2 shallow, 3 mid-level.
+!-- mfu_gas     updraft mass flux on the top face of layer k, >= 0 (kg m-2 s-1).
+!-- mfd_gas     downdraft mass flux on the top face of layer k, <= 0 (kg m-2 s-1).
+!-- detru_gas   updraft detrainment in layer k (kg m-2 s-1).
+!-- detrd_gas   downdraft detrainment in layer k+1 (kg m-2 s-1).
+!-- qtu_gas     updraft vapor plus condensate on the top face of layer k (kg/kg).
+!-- qtd_gas     downdraft vapor on the top face of layer k (kg/kg).
+ integer,intent(out),dimension(ims:ime,jms:jme),optional:: ktype_gas
+
+ real(kind=kind_phys),intent(out),dimension(ims:ime,kms:kme,jms:jme),optional:: &
+    mfu_gas,   &
+    mfd_gas,   &
+    detru_gas, &
+    detrd_gas, &
+    qtu_gas,   &
+    qtd_gas
+
 !--- local variables and arrays:
- integer:: i,im,j,k,kx,kx1
+ logical:: l_gas
+ integer:: i,im,j,k,kk,kx,kx1
  integer,dimension(its:ite)::  slimsk
 
  real(kind=kind_phys):: delt
@@ -153,10 +176,25 @@
  real(kind=kind_phys),dimension(its:ite,kts:kte):: rthcuten_hv,rqvcuten_hv,rqccuten_hv,rqicuten_hv, &
                                                    rucuten_hv,rvcuten_hv
 
+!work arrays of the plume export, allocated only when the caller asks for the export. An unallocated array is an
+!absent argument, so without the export cu_ntiedtke_run receives none of its optional arguments:
+ logical,dimension(:),allocatable:: ldcum_hv,lddraf_hv
+ integer,dimension(:),allocatable:: ktype_hv,kcbot_hv,kctop_hv,kdtop_hv
+ real(kind=kind_phys),dimension(:,:),allocatable:: mfu_hv,mfd_hv,detru_hv,detrd_hv,qu_hv,lu_hv,qd_hv
+
 !-----------------------------------------------------------------------------------------------------------------
 
  errmsg = ' '
  errflg = 0
+
+ l_gas = present(ktype_gas) .and. present(mfu_gas) .and. present(mfd_gas) .and. present(detru_gas) .and. &
+         present(detrd_gas) .and. present(qtu_gas) .and. present(qtd_gas)
+ if(l_gas) then
+    allocate(ldcum_hv(its:ite),lddraf_hv(its:ite))
+    allocate(ktype_hv(its:ite),kcbot_hv(its:ite),kctop_hv(its:ite),kdtop_hv(its:ite))
+    allocate(mfu_hv(its:ite,kts:kte),mfd_hv(its:ite,kts:kte),detru_hv(its:ite,kts:kte),detrd_hv(its:ite,kts:kte))
+    allocate(qu_hv(its:ite,kts:kte),lu_hv(its:ite,kts:kte),qd_hv(its:ite,kts:kte))
+ endif
 
  call cu_ntiedtke_init( &
                        con_cp  = cp  , con_rd = rd   , con_rv   = rv   , con_xlv = xlv    , &
@@ -223,7 +261,12 @@
                      poz  = ghtl   , pzz  = ghti   , pomg   = omg     , pap    = prsl    , &
                      paph = prsi   , evap = qfx_hv , hfx    = hfx_hv  , zprecc = rn      , &
                      lndj = slimsk , lq   = im     , km     = kx      , km1    = kx1     , &
-                     dt   = delt   , dx   = dx_hv  , errmsg = errmsg  , errflg = errflg    &
+                     dt   = delt   , dx   = dx_hv  ,                                         &
+                     ldcum     = ldcum_hv , lddraf    = lddraf_hv , kctype = ktype_hv , kcbot = kcbot_hv , &
+                     kctop     = kctop_hv , kdtop     = kdtop_hv  , pmfu   = mfu_hv   , pmfd  = mfd_hv   , &
+                     pmfu_detr = detru_hv , pmfd_detr = detrd_hv  , pqu    = qu_hv    , plu   = lu_hv    , &
+                     pqd       = qd_hv    ,                                                              &
+                     errmsg = errmsg  , errflg = errflg                                                  &
                         )
 
     call cu_ntiedtke_post_run( &
@@ -269,6 +312,23 @@
              enddo
           enddo
        endif
+    endif
+
+    if(l_gas) then
+       do i = its,ite
+          ktype_gas(i,j) = ktype_hv(i)
+       enddo
+       do k = kts,kte
+          kk = kte+kts-k
+          do i = its,ite
+             mfu_gas(i,k,j)   = mfu_hv(i,kk)
+             mfd_gas(i,k,j)   = mfd_hv(i,kk)
+             detru_gas(i,k,j) = detru_hv(i,kk)
+             detrd_gas(i,k,j) = detrd_hv(i,kk)
+             qtu_gas(i,k,j)   = qu_hv(i,kk) + lu_hv(i,kk)
+             qtd_gas(i,k,j)   = qd_hv(i,kk)
+          enddo
+       enddo
     endif
 
  enddo

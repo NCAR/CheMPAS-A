@@ -1,0 +1,81 @@
+--- a/physics_mmm/cu_ntiedtke.F90
++++ b/physics_mmm/cu_ntiedtke.F90
+@@ -147,7 +147,7 @@
+ !     level 1 subroutine 'cu_ntiedkte_run'
+       subroutine cu_ntiedtke_run(pu,pv,pt,pqv,pqc,pqi,pqvf,ptf,poz,pzz,pomg,pap,paph,evap,hfx, &
+                             zprecc,lndj,lq,km,km1,dt,dx,ldcum,lddraf,kctype,kcbot,kctop,kdtop, &
+-                            pmfu,pmfd,pmfu_detr,pmfd_detr,pmfu_entr,pmfd_entr,errmsg,errflg)
++                            pmfu,pmfd,pmfu_detr,pmfd_detr,pmfu_entr,pmfd_entr,pqu,plu,pqd,errmsg,errflg)
+ !=================================================================================================================
+ !     this is the interface between the model and the mass flux convection module
+ !     m.tiedtke      e.c.m.w.f.      1989
+@@ -210,6 +210,9 @@
+       real(kind=kind_phys),intent(out),dimension(:,:),optional:: pmfu,pmfd
+       real(kind=kind_phys),intent(out),dimension(:,:),optional:: pmfu_detr,pmfd_detr
+       real(kind=kind_phys),intent(out),dimension(:,:),optional:: pmfu_entr,pmfd_entr
++!     CheMPAS-A: updraft vapor, updraft condensate and downdraft vapor on half levels, specific (kg per kg
++!     of moist air).
++      real(kind=kind_phys),intent(out),dimension(:,:),optional:: pqu,plu,pqd
+ 
+ !--- local variables and arrays:
+       logical,dimension(lq):: locum,loddraf
+@@ -227,6 +230,7 @@
+       real(kind=kind_phys),dimension(lq,km):: zqq,pcte
+       real(kind=kind_phys),dimension(lq,km):: ztp1,zqp1,ztu,zqu,zlu,zlude,zmfu,zmfd,zqsat
+       real(kind=kind_phys),dimension(lq,km):: zmfude_rate,zmfdde_rate,zmfuen_rate,zmfden_rate
++      real(kind=kind_phys),dimension(lq,km):: zqd
+       real(kind=kind_phys),dimension(lq,km1):: pgeoh
+ 
+ !-----------------------------------------------------------------------------------------------------------------
+@@ -299,7 +303,7 @@
+      &     zqu,   zlu,       zlude,      zmfu,        zmfd,  &
+      &     zrain, pcte,      phhfl,      lndj,        pgeoh, &
+      &     dx,    scale_fac, scale_fac2, zmfude_rate, zmfdde_rate, &
+-     &     zmfuen_rate, zmfden_rate)
++     &     zmfuen_rate, zmfden_rate, zqd)
+ !
+ !     to include the cloud water and cloud ice detrained from convection
+ !
+@@ -380,6 +384,15 @@
+                enddo
+             enddo
+          endif
++         if(present(pqu) .and. present(plu) .and. present(pqd)) then
++            do k = 1,km
++               do j = 1,lq
++                  pqu(j,k) = zqu(j,k)
++                  plu(j,k) = zlu(j,k)
++                  pqd(j,k) = zqd(j,k)
++               enddo
++            enddo
++         endif
+       endif
+ 
+       return
+@@ -402,7 +415,8 @@
+      &     kctop,      idtop,       ptu,         pqu,         plu,         &
+      &     plude,      pmfu,        pmfd,        prain,       pcte,        &
+      &     phhfl,      lndj,        zgeoh,       dx,          scale_fac,   &
+-     &     scale_fac2, pmfude_rate, pmfdde_rate, pmfuen_rate, pmfden_rate)
++     &     scale_fac2, pmfude_rate, pmfdde_rate, pmfuen_rate, pmfden_rate, &
++     &     zqd)
+       implicit none
+ !
+ !***cumastrn*  master routine for cumulus massflux-scheme
+@@ -485,6 +499,7 @@
+       real(kind=kind_phys),intent(inout),dimension(klon,klev):: ptu,pqu,plu,plude,pmfu,pmfd
+       real(kind=kind_phys),intent(inout),dimension(klon,klev):: pmfude_rate,pmfdde_rate
+       real(kind=kind_phys),intent(inout),dimension(klon,klev):: pmfuen_rate,pmfden_rate
++      real(kind=kind_phys),intent(inout),dimension(klon,klev):: zqd
+ 
+ !--- local variables and arrays:
+       logical:: llo1
+@@ -512,7 +527,7 @@
+       real(kind=kind_phys),dimension(klev):: pmean
+       real(kind=kind_phys),dimension(klon,klev):: zdpmel
+       real(kind=kind_phys),dimension(klon,klev):: zmfuus,zmfdus,zuv2,ztenu,ztenv
+-      real(kind=kind_phys),dimension(klon,klev):: ztenh,zqenh,zqsenh,ztd,zqd
++      real(kind=kind_phys),dimension(klon,klev):: ztenh,zqenh,zqsenh,ztd
+       real(kind=kind_phys),dimension(klon,klev):: zmfus,zmfds,zmfuq,zmfdq,zdmfup,zdmfdp,zmful
+       real(kind=kind_phys),dimension(klon,klev):: zuu,zvu,zud,zvd,zlglac
+       real(kind=kind_phys),dimension(klon,klevp1):: pmflxr,pmflxs
