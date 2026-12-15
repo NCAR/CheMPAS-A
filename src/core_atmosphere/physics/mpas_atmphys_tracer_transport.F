@@ -15,7 +15,7 @@
  use mpas_atmphys_pbl_gas,only: pbl_gas_init,pbl_gas_enabled,pbl_gas_active,pbl_gas_apply,pbl_gas_finalize, &
                                 pbl_gas_begin_step,pbl_gas_refresh_time
  use mpas_atmphys_cu_gas ,only: cu_gas_init ,cu_gas_enabled ,cu_gas_active ,cu_gas_apply ,cu_gas_finalize, &
-                                cu_gas_begin_step,cu_gas_refresh_time
+                                cu_gas_begin_step,cu_gas_refresh_time,cu_gas_census
 
  implicit none
  private
@@ -328,8 +328,8 @@
  subroutine tracer_transport_log_budget(dminfo,time_s)
 !=================================================================================================================
 !log the domain budget of the last assembly (config_micm_transport_budget): one line per enabled process and
-!gas, reduced over all ranks, so every rank must call this. time_s is the model time [s] since the start of
-!the run.
+!gas and, with convective transport, one line with the plume census of the held operator, reduced over all
+!ranks, so every rank must call this. time_s is the model time [s] since the start of the run.
  type(dm_info),intent(in):: dminfo
  real(kind=RKIND),intent(in):: time_s
  integer:: n
@@ -339,6 +339,7 @@
     if(pbl_gas_enabled()) call log_budget_line('PBL',n,bud_pbl(n),dminfo,time_s)
     if(cu_gas_enabled() ) call log_budget_line('CU' ,n,bud_cu (n),dminfo,time_s)
  enddo
+ if(cu_gas_enabled()) call log_census_line(dminfo,time_s)
 
  end subroutine tracer_transport_log_budget
 
@@ -370,6 +371,31 @@
  call mpas_log_write(trim(line))
 
  end subroutine log_budget_line
+
+!=================================================================================================================
+ subroutine log_census_line(dminfo,time_s)
+!=================================================================================================================
+!plume census of the held convective operator's refresh (cu_gas_census), summed over ranks: columns stored,
+!columns of deep, shallow and mid-level convection, and detrainments closed by the scheme's adapter; maximum:
+!the refresh time [s] (-1 before the first refresh).
+ type(dm_info),intent(in):: dminfo
+ real(kind=RKIND),intent(in):: time_s
+ integer:: counts(5)
+ real(kind=RKIND):: s(5),x(1),rs(5),rx(1)
+ character(len=2*StrKIND):: line
+
+ call cu_gas_census(counts)
+ s = real(counts,kind=RKIND)
+ x = (/cu_gas_refresh_time()/)
+ call mpas_dmpar_sum_real_array(dminfo,5,s,rs)
+ call mpas_dmpar_max_real_array(dminfo,1,x,rx)
+
+ write(line,'(a)') '[transport] census CU t='//r2s(time_s)//' refresh='//r2s(rx(1))// &
+       ' columns='//i2s(nint(rs(1)))//' deep='//i2s(nint(rs(2)))//' shallow='//i2s(nint(rs(3)))// &
+       ' midlevel='//i2s(nint(rs(4)))//' closed='//i2s(nint(rs(5)))
+ call mpas_log_write(trim(line))
+
+ end subroutine log_census_line
 
 !=================================================================================================================
  function r2s(x) result(s)

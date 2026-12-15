@@ -14,17 +14,20 @@
 
  implicit none
  private
- public:: cu_gas_init,               &
-          cu_gas_enabled,            &
-          cu_gas_active,             &
-          cu_gas_apply,              &
-          cu_gas_finalize,           &
-          cu_gas_operator,           &
-          cu_gas_ntiedtke_plumes,    &
-          cu_gas_cache_setup,        &
-          cu_gas_cache_store_column, &
-          cu_gas_cache_refreshed,    &
-          cu_gas_begin_step,         &
+ public:: cu_gas_init,                        &
+          cu_gas_enabled,                     &
+          cu_gas_active,                      &
+          cu_gas_apply,                       &
+          cu_gas_finalize,                    &
+          cu_gas_operator,                    &
+          cu_gas_ntiedtke_plumes,             &
+          cu_gas_cache_setup,                 &
+          cu_gas_cache_store_column,          &
+          cu_gas_cache_store_ntiedtke_column, &
+          cu_gas_cache_complete,              &
+          cu_gas_cache_refreshed,             &
+          cu_gas_census,                      &
+          cu_gas_begin_step,                  &
           cu_gas_refresh_time
 
 
@@ -36,13 +39,16 @@
 !   cu_gas_begin_step(dt)           once per assembly, before any cu_gas_apply: stops the model unless the held
 !                                   operator was refreshed within its convection interval
 !   cu_gas_apply(iCell,dt,m_d,q)    q(nTransport,nVertLevels) -> q after dt [kg/kg dry air], closed column
+!   cu_gas_census(counts)           the plume census of the held operator's refresh, for the budget log
 !   cu_gas_finalize()
 !
 !Each time the convection scheme runs, the convection driver stores every owned column's plumes
-!(cu_gas_cache_store_column) before chemistry runs, then stamps the cache (cu_gas_cache_refreshed). Every model
-!step, transport assembly applies the held operator, plume transport with upwind compensating motion
-!(pbl_edmf_column) with the model dt, to the post-chemistry gases. Only the operator is held, never a gas
-!increment; it is not restarted, because the convection alarm rings at a restart's first step and rebuilds it.
+!(cu_gas_cache_store_column, or cu_gas_cache_store_ntiedtke_column from new Tiedtke's exports) before chemistry
+!runs, then stamps the cache (cu_gas_cache_refreshed), which stops the model unless every column was stored since
+!the last refresh and keeps this refresh's census. Every model step, transport assembly applies the held
+!operator, plume transport with upwind compensating motion (pbl_edmf_column) with the model dt, to the
+!post-chemistry gases. Only the operator is held, never a gas increment; it is not restarted, because the
+!convection alarm rings at a restart's first step and rebuilds it.
 !
 !A convective scheme exports, per plume, its dry mass flux on faces and its detrainment in layers; MPAS level k = 1
 !is at the ground and face k is the lower interface of layer k. An updraft carries Mu(k) >= 0 upward through
@@ -60,6 +66,14 @@
  real(kind=RKIND),dimension(:,:,:),allocatable,save:: eu_cache ! (nVertLevels,nup,nCellsSolve) its entrainment
  real(kind=RKIND),dimension(:,:,:),allocatable,save:: nd_cache ! (nVertLevels+1,ndown,nCellsSolve) downdraft flux
  real(kind=RKIND),dimension(:,:,:),allocatable,save:: ed_cache ! (nVertLevels,ndown,nCellsSolve) its entrainment
+
+!the columns stored since the last refresh and, for this refresh's census, each one's convection type (1 deep,
+!2 shallow, 3 mid-level, 0 none or not known) and the detrainments the new Tiedtke adapter closed in it.
+ logical,dimension(:),allocatable,save:: stored_cache          ! (nCellsSolve)
+ integer,dimension(:),allocatable,save:: ktype_cache           ! (nCellsSolve)
+ integer,dimension(:),allocatable,save:: nclosed_cache         ! (nCellsSolve)
+!census of the last refresh: columns stored, columns of deep, shallow and mid-level convection, closures.
+ integer,dimension(5),save:: census_last = 0
 
 !refresh stamp of the held operator: model steps since the convection scheme last refreshed it (-1 before the
 !first refresh), and the model time [s] and convection interval [s] of that refresh.
@@ -111,7 +125,8 @@
  call pbl_edmf_column(dt,m_d,mu_cache(:,:,iCell),eu_cache(:,:,iCell),nd_cache(:,:,iCell),ed_cache(:,:,iCell), &
                       q,nsub,ok)
  if(.not.ok) call physics_error_fatal('[transport] CU: convective mass-flux operator for MICM gases needs more '// &
-                                      'than 1e4 substeps (non-finite or implausible plume mass flux)')
+                                      'than 1e4 substeps (non-finite or implausible plume mass flux), or a dry '// &
+                                      'layer mass m_d is not positive')
 
  end subroutine cu_gas_apply
 
@@ -119,27 +134,33 @@
  subroutine cu_gas_cache_setup(nlevels,ncells,nup,ndown)
 !=================================================================================================================
 !allocate the per-column operator cache with nup updrafts and ndown downdrafts per column (ndown may be 0);
-!every column starts inactive and empty.
+!every column starts inactive, empty and not stored.
  integer,intent(in):: nlevels,ncells,nup,ndown
 
  call cu_gas_cache_free()
  allocate(mask_cache(ncells))
  allocate(mu_cache(nlevels+1,nup,ncells),eu_cache(nlevels,nup,ncells))
  allocate(nd_cache(nlevels+1,ndown,ncells),ed_cache(nlevels,ndown,ncells))
+ allocate(stored_cache(ncells),ktype_cache(ncells),nclosed_cache(ncells))
  mask_cache(:)     = .false.
  mu_cache(:,:,:)   = 0._RKIND
  eu_cache(:,:,:)   = 0._RKIND
  nd_cache(:,:,:)   = 0._RKIND
  ed_cache(:,:,:)   = 0._RKIND
+ stored_cache(:)   = .false.
+ ktype_cache(:)    = 0
+ nclosed_cache(:)  = 0
 
  end subroutine cu_gas_cache_setup
 
 !=================================================================================================================
  subroutine cu_gas_cache_store_column(iCell,Mu,Du,Nd,Dd,ok)
 !=================================================================================================================
-!store this refresh's operator for column iCell from the scheme's plumes (cu_gas_operator). The column is active
-!when the plumes are valid and carry flux; otherwise it is stored empty and inactive, and the caller decides
-!whether an invalid column (ok = .false.) stops the model.
+!store this refresh's operator for column iCell from the scheme's plumes (cu_gas_operator), and mark the column
+!stored. The plumes are invalid unless their shapes match the cache: fluxes on its nlevels+1 faces, detrainment in
+!its nlevels layers, nup updrafts and ndown downdrafts. The column is active when the plumes are valid and carry
+!flux; otherwise it is stored empty and inactive, and the caller decides whether an invalid column (ok = .false.)
+!stops the model. Without a cache, or for a column outside it, ok is false and nothing is stored.
  integer,intent(in):: iCell
  real(kind=RKIND),intent(in),dimension(:,:):: Mu   ! (nVertLevels+1,nup) updraft dry mass flux, upward [kg m-2 s-1]
  real(kind=RKIND),intent(in),dimension(:,:):: Du   ! (nVertLevels,nup) updraft detrainment [kg m-2 s-1]
@@ -147,8 +168,16 @@
  real(kind=RKIND),intent(in),dimension(:,:):: Dd   ! (nVertLevels,ndown) downdraft detrainment [kg m-2 s-1]
  logical,intent(out):: ok
 
- call cu_gas_operator(Mu,Du,Nd,Dd,eu_cache(:,:,iCell),ed_cache(:,:,iCell),ok)
- mask_cache(iCell) = ok .and. (any(Mu > 0._RKIND) .or. any(Nd > 0._RKIND))
+ ok = allocated(mask_cache)
+ if(ok) ok = iCell >= 1 .and. iCell <= size(mask_cache)
+ if(.not.ok) return
+
+ ok = all(shape(Mu) == shape(mu_cache(:,:,iCell))) .and. all(shape(Du) == shape(eu_cache(:,:,iCell))) .and. &
+      all(shape(Nd) == shape(nd_cache(:,:,iCell))) .and. all(shape(Dd) == shape(ed_cache(:,:,iCell)))
+ if(ok) call cu_gas_operator(Mu,Du,Nd,Dd,eu_cache(:,:,iCell),ed_cache(:,:,iCell),ok)
+!the activity of an invalid export is never computed: it may hold a NaN
+ mask_cache(iCell) = .false.
+ if(ok) mask_cache(iCell) = any(Mu > 0._RKIND) .or. any(Nd > 0._RKIND)
  if(mask_cache(iCell)) then
     mu_cache(:,:,iCell) = Mu(:,:)
     nd_cache(:,:,iCell) = Nd(:,:)
@@ -158,21 +187,96 @@
     nd_cache(:,:,iCell) = 0._RKIND
     ed_cache(:,:,iCell) = 0._RKIND
  endif
+ stored_cache(iCell)  = .true.
+ ktype_cache(iCell)   = 0
+ nclosed_cache(iCell) = 0
 
  end subroutine cu_gas_cache_store_column
+
+!=================================================================================================================
+ subroutine cu_gas_cache_store_ntiedtke_column(iCell,ktype,mfu,mfd,detru,detrd,qtu,qtd,qv,ok)
+!=================================================================================================================
+!store column iCell from one column of new Tiedtke's final plumes, as cu_ntiedtke_driver exports them: the dry
+!plumes of cu_gas_ntiedtke_plumes, then cu_gas_cache_store_column. The inputs hold one value for each layer
+!k = 1..nVertLevels from the ground, as cu_gas_ntiedtke_plumes takes them: fluxes and plume water on the top face
+!of layer k, the updraft's detrainment in layer k and the downdraft's in layer k+1. For this refresh's census, a
+!valid column also records the scheme's convection type ktype (1 deep, 2 shallow, 3 mid-level, 0 none) and the
+!detrainments the adapter closed. ok is false, and the column is stored empty and inactive, when the adapter
+!rejects the export or the store rejects its plumes; the caller decides whether that stops the model.
+ integer,intent(in):: iCell
+ integer,intent(in):: ktype
+ real(kind=RKIND),intent(in),dimension(:):: mfu     ! (nVertLevels) updraft moist mass flux, >= 0 [kg m-2 s-1]
+ real(kind=RKIND),intent(in),dimension(:):: mfd     ! (nVertLevels) downdraft moist mass flux, upward, <= 0
+ real(kind=RKIND),intent(in),dimension(:):: detru   ! (nVertLevels) updraft moist detrainment [kg m-2 s-1]
+ real(kind=RKIND),intent(in),dimension(:):: detrd   ! (nVertLevels) downdraft moist detrainment [kg m-2 s-1]
+ real(kind=RKIND),intent(in),dimension(:):: qtu     ! (nVertLevels) updraft vapor plus condensate, specific [kg/kg]
+ real(kind=RKIND),intent(in),dimension(:):: qtd     ! (nVertLevels) downdraft vapor, specific [kg/kg]
+ real(kind=RKIND),intent(in),dimension(:):: qv      ! (nVertLevels) environment's vapor mixing ratio [kg/kg]
+ logical,intent(out):: ok
+
+ real(kind=RKIND),dimension(size(mfu)+1,1):: Mu,Nd  ! dry plume fluxes on faces [kg m-2 s-1]
+ real(kind=RKIND),dimension(size(mfu),1):: Du,Dd    ! dry plume detrainment in layers [kg m-2 s-1]
+ integer:: nclosed
+ logical:: stored
+
+ call cu_gas_ntiedtke_plumes(mfu,mfd,detru,detrd,qtu,qtd,qv,Mu,Du,Nd,Dd,nclosed,ok)
+ call cu_gas_cache_store_column(iCell,Mu,Du,Nd,Dd,stored)
+ ok = ok .and. stored
+ if(ok) then
+    ktype_cache(iCell)   = ktype
+    nclosed_cache(iCell) = nclosed
+ endif
+
+ end subroutine cu_gas_cache_store_ntiedtke_column
+
+!=================================================================================================================
+ logical function cu_gas_cache_complete()
+!=================================================================================================================
+!true when every column of the cache was stored since the last refresh (false without a cache).
+
+ cu_gas_cache_complete = .false.
+ if(allocated(stored_cache)) cu_gas_cache_complete = all(stored_cache)
+
+ end function cu_gas_cache_complete
 
 !=================================================================================================================
  subroutine cu_gas_cache_refreshed(time_s,interval_s)
 !=================================================================================================================
 !stamp the cache after the convection driver has stored every owned column in this convection call: time_s is
-!the model time of the call [s], interval_s the convection interval [s].
+!the model time of the call [s], interval_s the convection interval [s]. Stops the model unless every column was
+!stored since the last refresh, so that no column keeps an older operator under this stamp; then keeps this
+!refresh's census and clears the marks for the next refresh.
  real(kind=RKIND),intent(in):: time_s,interval_s
+
+ if(.not.cu_gas_cache_complete()) &
+    call physics_error_fatal('[transport] CU: the convection scheme did not store the MICM gas operator of '// &
+                             'every column before the refresh')
+ census_last(1) = count(stored_cache)
+ census_last(2) = count(ktype_cache == 1)
+ census_last(3) = count(ktype_cache == 2)
+ census_last(4) = count(ktype_cache == 3)
+ census_last(5) = sum(nclosed_cache)
+ stored_cache(:)  = .false.
+ ktype_cache(:)   = 0
+ nclosed_cache(:) = 0
 
  refresh_age      = 0
  refresh_time     = time_s
  refresh_interval = interval_s
 
  end subroutine cu_gas_cache_refreshed
+
+!=================================================================================================================
+ subroutine cu_gas_census(counts)
+!=================================================================================================================
+!plume census of the last refresh (zero before the first): columns stored, columns of deep, shallow and mid-level
+!convection, and detrainments the new Tiedtke adapter closed (one per plume and layer, so a layer closed in both
+!plumes counts twice).
+ integer,intent(out),dimension(5):: counts
+
+ counts(:) = census_last(:)
+
+ end subroutine cu_gas_census
 
 !=================================================================================================================
  subroutine cu_gas_begin_step(dt)
@@ -207,6 +311,7 @@
  refresh_age      = -1
  refresh_time     = -1._RKIND
  refresh_interval = 0._RKIND
+ census_last(:)   = 0
 
  end subroutine cu_gas_finalize
 
@@ -214,11 +319,14 @@
  subroutine cu_gas_cache_free
 !=================================================================================================================
 
- if(allocated(mask_cache)) deallocate(mask_cache)
- if(allocated(mu_cache)  ) deallocate(mu_cache)
- if(allocated(eu_cache)  ) deallocate(eu_cache)
- if(allocated(nd_cache)  ) deallocate(nd_cache)
- if(allocated(ed_cache)  ) deallocate(ed_cache)
+ if(allocated(mask_cache)   ) deallocate(mask_cache)
+ if(allocated(mu_cache)     ) deallocate(mu_cache)
+ if(allocated(eu_cache)     ) deallocate(eu_cache)
+ if(allocated(nd_cache)     ) deallocate(nd_cache)
+ if(allocated(ed_cache)     ) deallocate(ed_cache)
+ if(allocated(stored_cache) ) deallocate(stored_cache)
+ if(allocated(ktype_cache)  ) deallocate(ktype_cache)
+ if(allocated(nclosed_cache)) deallocate(nclosed_cache)
 
  end subroutine cu_gas_cache_free
 
