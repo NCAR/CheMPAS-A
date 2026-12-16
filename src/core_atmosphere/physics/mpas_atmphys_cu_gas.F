@@ -475,13 +475,16 @@
 !
 !The moist faces are Mm(k+1) = mfu(k) and Nm(k+1) = -mfd(k), with Mm(1) = Nm(1) = 0, and the moist detrainment
 !Dum(k) = detru(k) and Ddm(k) = detrd(k-1), with Ddm(1) = Nm(2): what reaches the top face of layer 1 detrains
-!there. As in the scheme's own closure, each detrainment is raised until its plume's moist entrainment by
-!continuity is not negative,
+!there. Exported detrainment in a layer that touches no face with that plume's flux is not part of the final
+!plume and is dropped: Dum(k) = 0 where Mm(k) = Mm(k+1) = 0, and Ddm(k) = 0 where Nm(k) = Nm(k+1) = 0. As in the
+!scheme's own closure, each detrainment is then raised until its plume's moist entrainment by continuity is not
+!negative,
 !
 !   Dum(k) = max(Dum(k), Mm(k) - Mm(k+1)),   Ddm(k) = max(Ddm(k), Nm(k+1) - Nm(k)),
 !   Eum(k) = Mm(k+1) - Mm(k) + Dum(k),       Edm(k) = Nm(k) - Nm(k+1) + Ddm(k),
 !
-!and nclosed counts the detrainments, of either plume, raised by more than 1e-12 times the column's largest flux.
+!and nclosed counts the detrainments, of either plume, raised by more than 1e-12 times the column's largest flux
+!(a dropped detrainment is not raised, and is not counted).
 !Entrained air carries the environment's dry fraction, fe(k) = 1/(1+qv(k)). Air crossing a face carries the dry
 !fraction of the plume there, fu = 1 - qtu or fd = 1 - qtd (1 on a face without flux), except where the plume
 !water on a face with flux is exactly zero: the scheme never set it, and the air crossing that face carries the
@@ -554,17 +557,25 @@
  enddo
  if(.not.ok) return
 
-!moist faces and detrainment, closed by the scheme's rule (abs gives -mfd without a negative zero)
+!moist faces and detrainment, closed by the scheme's rule (abs gives -mfd without a negative zero). Detrainment in
+!a layer that touches no face with that plume's flux is dropped first: the scheme rescales and fixes up its updraft
+!detrainment only from the layer just above the updraft's top face down, and its own tendencies read it only there.
+!Higher up the array keeps what an earlier pass of cuascn left, which can exceed the column's largest flux. The
+!scheme clears its downdraft detrainment itself where no flux enters a layer from above, and the same reading is
+!applied to both plumes. A dropped value is no closure: the rule then raises it to max(0, 0) = 0.
  Mm(1) = 0._RKIND
  Nm(1) = 0._RKIND
  Mm(2:nz+1) = mfu(:)
  Nm(2:nz+1) = abs(mfd(:))
+ Dum(:) = detru(:)
  Ddm(1) = Nm(2)
  Ddm(2:nz) = detrd(1:nz-1)
+ where(Mm(1:nz) == 0._RKIND .and. Mm(2:nz+1) == 0._RKIND) Dum = 0._RKIND
+ where(Nm(1:nz) == 0._RKIND .and. Nm(2:nz+1) == 0._RKIND) Ddm = 0._RKIND
  tol = roundoff*max(maxval(Mm),maxval(Nm))
  do k = 1, nz
-    raised = max(detru(k),Mm(k)-Mm(k+1))
-    if(raised-detru(k) > tol) nclosed = nclosed + 1
+    raised = max(Dum(k),Mm(k)-Mm(k+1))
+    if(raised-Dum(k) > tol) nclosed = nclosed + 1
     Dum(k) = raised
     raised = max(Ddm(k),Nm(k+1)-Nm(k))
     if(raised-Ddm(k) > tol) nclosed = nclosed + 1
