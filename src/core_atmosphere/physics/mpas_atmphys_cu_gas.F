@@ -482,10 +482,12 @@
 !   Eum(k) = Mm(k+1) - Mm(k) + Dum(k),       Edm(k) = Nm(k) - Nm(k+1) + Ddm(k),
 !
 !and nclosed counts the detrainments, of either plume, raised by more than 1e-12 times the column's largest flux.
-!Air crossing a face carries the dry fraction of the plume there, fu = 1 - qtu or fd = 1 - qtd (1 on a face
-!without flux); entrained air carries the environment's, fe = 1/(1+qv); detrained air carries the plume's on the
-!face it leaves through, fuo(k) = fu(k+1) and fdo(k) = fd(k), or the plume's other face where that one has no
-!flux. Then
+!Entrained air carries the environment's dry fraction, fe(k) = 1/(1+qv(k)). Air crossing a face carries the dry
+!fraction of the plume there, fu = 1 - qtu or fd = 1 - qtd (1 on a face without flux), except where the plume
+!water on a face with flux is exactly zero: the scheme never set it, and the air crossing that face carries the
+!dry fraction of the layer it leaves, fu(k+1) = fe(k) for the updraft and fd(k+1) = fe(k+1) for the downdraft.
+!Detrained air carries the plume's dry fraction on the face it leaves through, fuo(k) = fu(k+1) and fdo(k) = fd(k),
+!or the plume's other face where that one has no flux. Then
 !
 !   Mu(k) = fu(k)*Mm(k),   Nd(k) = fd(k)*Nm(k),
 !   Du(k) = fuo(k)*Dum(k) + max(0, fe(k)*Eum(k) - fuo(k)*Dum(k) - (Mu(k+1) - Mu(k))),
@@ -519,7 +521,8 @@
  real(kind=RKIND),dimension(size(mfu)+1):: fu,fd   ! plume dry fractions on faces
  real(kind=RKIND),dimension(size(mfu)):: Dum,Ddm   ! moist detrainment in layers [kg m-2 s-1]
  real(kind=RKIND),dimension(size(mfu)):: Eum,Edm   ! moist entrainment in layers [kg m-2 s-1]
- real(kind=RKIND):: fe,fuo,fdo,raised,tol
+ real(kind=RKIND),dimension(size(mfu)):: fe        ! environment's dry fraction in layers
+ real(kind=RKIND):: fuo,fdo,raised,tol
  integer:: k,nz
 
  nz = size(mfu)
@@ -570,23 +573,41 @@
  Eum(:) = Mm(2:nz+1) - Mm(1:nz) + Dum(:)
  Edm(:) = Nm(1:nz) - Nm(2:nz+1) + Ddm(:)
 
-!dry fractions of the plumes on faces with flux, dry fluxes, and dry detrainment that closes dry continuity
+!dry fractions of the plumes on faces with flux, dry fluxes, and dry detrainment that closes dry continuity. A
+!plume water of exactly zero on a face with flux is one the scheme never set: cuascn zeroes the updraft's water at
+!the lowest half level in columns that are not convective yet and never sets it again, so a mid-level column,
+!whose cloud base lies higher, exports zero water on the top face of its lowest layer, where its sub-cloud ramp
+!puts flux. Read as water, the zero would make that air perfectly dry. The air crossing such a face is the air of
+!the layer it leaves, below the face for the updraft and above it for the downdraft (mfd(nz) = 0, so that layer
+!exists).
+ fe(:) = 1._RKIND/(1._RKIND+qv(:))
  fu(:) = 1._RKIND
  fd(:) = 1._RKIND
  do k = 1, nz
-    if(mfu(k) > 0._RKIND) fu(k+1) = 1._RKIND - qtu(k)
-    if(mfd(k) < 0._RKIND) fd(k+1) = 1._RKIND - qtd(k)
+    if(mfu(k) > 0._RKIND) then
+       if(qtu(k) > 0._RKIND) then
+          fu(k+1) = 1._RKIND - qtu(k)
+       else
+          fu(k+1) = fe(k)
+       endif
+    endif
+    if(mfd(k) < 0._RKIND) then
+       if(qtd(k) > 0._RKIND) then
+          fd(k+1) = 1._RKIND - qtd(k)
+       else
+          fd(k+1) = fe(k+1)
+       endif
+    endif
  enddo
  Mu(:,1) = fu(:)*Mm(:)
  Nd(:,1) = fd(:)*Nm(:)
  do k = 1, nz
-    fe = 1._RKIND/(1._RKIND+qv(k))
     fuo = fu(k)
     if(Mm(k+1) > 0._RKIND) fuo = fu(k+1)
     fdo = fd(k+1)
     if(Nm(k) > 0._RKIND) fdo = fd(k)
-    Du(k,1) = fuo*Dum(k) + max(0._RKIND,fe*Eum(k)-fuo*Dum(k)-(Mu(k+1,1)-Mu(k,1)))
-    Dd(k,1) = fdo*Ddm(k) + max(0._RKIND,fe*Edm(k)-fdo*Ddm(k)-(Nd(k,1)-Nd(k+1,1)))
+    Du(k,1) = fuo*Dum(k) + max(0._RKIND,fe(k)*Eum(k)-fuo*Dum(k)-(Mu(k+1,1)-Mu(k,1)))
+    Dd(k,1) = fdo*Ddm(k) + max(0._RKIND,fe(k)*Edm(k)-fdo*Ddm(k)-(Nd(k,1)-Nd(k+1,1)))
  enddo
 
  end subroutine cu_gas_ntiedtke_plumes
