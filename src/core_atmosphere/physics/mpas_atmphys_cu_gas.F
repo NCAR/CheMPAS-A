@@ -558,11 +558,11 @@
  if(.not.ok) return
 
 !moist faces and detrainment, closed by the scheme's rule (abs gives -mfd without a negative zero). Detrainment in
-!a layer that touches no face with that plume's flux is dropped first: the scheme rescales and fixes up its updraft
-!detrainment only from the layer just above the updraft's top face down, and its own tendencies read it only there.
-!Higher up the array keeps what an earlier pass of cuascn left, which can exceed the column's largest flux. The
-!scheme clears its downdraft detrainment itself where no flux enters a layer from above, and the same reading is
-!applied to both plumes. A dropped value is no closure: the rule then raises it to max(0, 0) = 0.
+!a layer that touches no face with that plume's flux is dropped first: a layer with no flux on either face has no
+!mass to detrain. The scheme rescales and fixes up its updraft detrainment only from the layer just above the
+!updraft's top face down, and its own tendencies read it only there; a value higher up is never revised or read by
+!the scheme. The scheme clears its downdraft detrainment itself where no flux enters a layer from above, and the
+!same reading is applied to both plumes. A dropped value is no closure: the rule then raises it to max(0, 0) = 0.
  Mm(1) = 0._RKIND
  Nm(1) = 0._RKIND
  Mm(2:nz+1) = mfu(:)

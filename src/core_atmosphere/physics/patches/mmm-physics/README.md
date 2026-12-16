@@ -52,6 +52,14 @@ removed.
   `cu_ntiedtke-export-plumes.chempas-part.diff`. That diff is not in
   `MANIFEST` and is not applied: the patch already contains it.
 
+Fowler's `pmfu_entr` and `pmfd_entr` are incomplete, and nothing here uses
+them: the MPAS wrapper does not request them, and the gas transport takes each
+plume's entrainment from continuity. `cumastrn` sets `pmfu_entr` only above
+the cloud base (`jk < kcbot`) and leaves zero at and below it, where the
+updraft's flux still grows. `pmfd_entr` is set below `kdtop` as
+`pmfd(jk) - pmfd(jk-1) - pmfd_detr(jk)`, which has the opposite sign to the
+downdraft's entrainment.
+
 The patched file has SHA-256
 `62fdc478e9546fae008e7e41010f617d8aea8e34ab711c7325c692abac6a1b89`.
 Reversing Part 2 on it gives Fowler's file. If MMM-physics takes up Fowler's

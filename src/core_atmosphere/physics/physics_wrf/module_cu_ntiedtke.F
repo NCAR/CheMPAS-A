@@ -189,6 +189,13 @@
 
  l_gas = present(ktype_gas) .and. present(mfu_gas) .and. present(mfd_gas) .and. present(detru_gas) .and. &
          present(detrd_gas) .and. present(qtu_gas) .and. present(qtd_gas)
+!a partial set of the plume exports is an error, and the scheme does not run:
+ if(.not.l_gas .and. (present(ktype_gas) .or. present(mfu_gas) .or. present(mfd_gas) .or. present(detru_gas) .or. &
+                      present(detrd_gas) .or. present(qtu_gas) .or. present(qtd_gas))) then
+    errmsg = 'cu_ntiedtke_driver: the seven plume exports (ktype_gas to qtd_gas) must all be present or all absent'
+    errflg = 1
+    return
+ endif
  if(l_gas) then
     allocate(ldcum_hv(its:ite),lddraf_hv(its:ite))
     allocate(ktype_hv(its:ite),kcbot_hv(its:ite),kctop_hv(its:ite),kdtop_hv(its:ite))

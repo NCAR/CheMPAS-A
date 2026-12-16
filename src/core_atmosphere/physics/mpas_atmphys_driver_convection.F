@@ -1145,10 +1145,9 @@
     if(.not.ok) then
        write(cell,'(i0)') i
        call physics_error_fatal('[transport] CU: invalid new Tiedtke plumes for MICM gases in local cell '// &
-                                trim(cell)//' of this rank (non-finite or wrongly signed flux, detrainment or '// &
-                                'humidity, flux or downdraft detrainment at the model top, plume water outside '// &
-                                '[0,1) on a face with flux, detrainment outside the plume, or negative '// &
-                                'entrainment)')
+                                trim(cell)//' of this rank: a flux, detrainment or humidity is not finite or '// &
+                                'has the wrong sign, flux or downdraft detrainment is nonzero at the model top, '// &
+                                'or plume water on a face with flux is not finite or lies outside [0,1).')
     endif
  enddo
  enddo
