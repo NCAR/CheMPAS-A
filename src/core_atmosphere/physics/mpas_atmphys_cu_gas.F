@@ -11,7 +11,7 @@
  use mpas_pool_routines,only: mpas_pool_get_config,mpas_pool_get_dimension
  use mpas_log,only: mpas_log_write
  use mpas_atmphys_pbl_edmf,only: pbl_edmf_column
- use mpas_atmphys_tracer_column,only: tracer_transport_check_capability,transport_operator_valid
+ use mpas_atmphys_tracer_column,only: tracer_transport_check_capability,transport_operator_valid,transport_thread_reason
  use mpas_atmphys_utilities,only: physics_error_fatal
 
  implicit none
@@ -24,6 +24,8 @@
           cu_gas_finalize,                    &
           cu_gas_operator,                    &
           cu_gas_ntiedtke_plumes,             &
+          cu_gas_gf_plumes,                   &
+          cu_gas_cache_store_gf_column,       &
           cu_gas_cache_setup,                 &
           cu_gas_cache_store_column,          &
           cu_gas_cache_store_ntiedtke_column, &
@@ -34,7 +36,7 @@
           cu_gas_refresh_time
 
 
-!Convective transport of MICM gases, with config_micm_convective_transport. Supported for new Tiedtke at the default
+!Convective transport of MICM gases, with config_micm_convective_transport. New Tiedtke and Grell-Freitas at the default
 !convection interval with one OpenMP thread; convection off is a supported zero-transport case (cu_gas_capability).
 !Interface used by mpas_atmphys_tracer_transport:
 !   cu_gas_init(block,nTransport)   resolve the scheme and check capability, once after chemistry_init
@@ -47,7 +49,7 @@
 !   cu_gas_finalize()
 !
 !Each time the convection scheme runs, the convection driver stores every owned column's plumes
-!(cu_gas_cache_store_column, or cu_gas_cache_store_ntiedtke_column from new Tiedtke's exports) before chemistry
+!through the scheme-specific adapter and cu_gas_cache_store_column before chemistry
 !runs, then stamps the cache (cu_gas_cache_refreshed), which stops the model unless every column was stored since
 !the last refresh and keeps this refresh's census. Every model step, transport assembly applies the held
 !operator, plume transport with upwind compensating motion (pbl_edmf_column) with the model dt, to the
@@ -62,7 +64,7 @@
 !   Eu(k) = Mu(k+1) - Mu(k) + Du(k),   Ed(k) = Nd(k) - Nd(k+1) + Dd(k),
 !
 !which is the form mpas_atmphys_pbl_edmf transports: a plume is rooted where its flux starts and ends where all
-!of it has detrained. cu_gas_ntiedtke_plumes gives these dry plumes from new Tiedtke's moist exports.
+!of it has detrained. cu_gas_ntiedtke_plumes and cu_gas_gf_plumes convert each scheme's moist exports.
 
 
  logical,save:: enabled = .false.
@@ -73,7 +75,8 @@
  real(kind=RKIND),dimension(:,:,:),allocatable,save:: ed_cache ! (nVertLevels,ndown,nCellsSolve) its entrainment
 
 !the columns stored since the last refresh and, for this refresh's census, each one's convection type (1 deep,
-!2 shallow, 3 mid-level, 0 none or not known) and the detrainments the new Tiedtke adapter closed in it.
+!2 shallow, 3 mid-level, 4 deep and shallow, 0 none or unknown) and the detrainments the adapter closed in it.
+ integer,parameter:: deep_and_shallow = 4
  logical,dimension(:),allocatable,save:: stored_cache          ! (nCellsSolve)
  integer,dimension(:),allocatable,save:: ktype_cache           ! (nCellsSolve)
  integer,dimension(:),allocatable,save:: nclosed_cache         ! (nCellsSolve)
@@ -99,7 +102,7 @@
 
  logical,pointer:: requested
  character(len=StrKIND),pointer:: convection_scheme,conv_interval
- integer,pointer:: nThreads
+ integer,pointer:: nThreads,closure_deep,closure_shallow
  integer,pointer:: nVertLevels,nCellsSolve
  integer:: threads
  logical:: supported
@@ -124,32 +127,33 @@
  call mpas_pool_get_dimension(block%dimensions,'nThreads',nThreads)
  threads = 1
  if(associated(nThreads)) threads = nThreads
- call cu_gas_capability(convection_scheme,conv_interval,threads,supported,reason)
+ call mpas_pool_get_config(block%configs,'config_gfconv_closure_deep',closure_deep)
+ call mpas_pool_get_config(block%configs,'config_gfconv_closure_shallow',closure_shallow)
+ call cu_gas_capability(convection_scheme,conv_interval,threads,supported,reason,closure_deep,closure_shallow)
  call tracer_transport_check_capability('CU',.true.,convection_scheme,supported,reason)
  enabled = trim(convection_scheme) /= 'off'
  if(enabled) call mpas_log_write('[transport] CU: '//trim(convection_scheme)//' gas operator refreshed at each '// &
                                  'convection call (config_conv_interval = '//trim(conv_interval)//') and '// &
                                  'applied every model step')
-!new Tiedtke exports one updraft and one downdraft per column.
+!Keep Grell-Freitas's deep and shallow updrafts separate, including where their faces overlap.
  if(enabled) then
     call mpas_pool_get_dimension(block%dimensions,'nVertLevels',nVertLevels)
     call mpas_pool_get_dimension(block%dimensions,'nCellsSolve',nCellsSolve)
-    call cu_gas_cache_setup(nVertLevels,nCellsSolve,nup=1,ndown=1)
+    call cu_gas_cache_setup(nVertLevels,nCellsSolve,nup=merge(2,1,convection_scheme == 'cu_grell_freitas'),ndown=1)
  endif
 
  end subroutine cu_gas_init
 
 !=================================================================================================================
- pure subroutine cu_gas_capability(convection_scheme,conv_interval,nthreads,supported,reason)
+ pure subroutine cu_gas_capability(convection_scheme,conv_interval,nthreads,supported,reason,closure_deep,closure_shallow)
 !=================================================================================================================
-!qualified convection configurations for MICM gas transport: new Tiedtke at the default convection interval
-!(config_conv_interval = 'none': the scheme runs every model step) with one OpenMP thread. Convection off is a
-!supported zero-transport case at any interval. Grell-Freitas is not qualified yet, and no other scheme has an
-!adapter. An unsupported scheme is reported before the interval, and the interval before the threads.
+!Check the scheme and its closures before the interval and thread count.
+!Omitted closure options denote the Registry defaults.
  character(len=*),intent(in):: convection_scheme,conv_interval
  integer,intent(in):: nthreads
  logical,intent(out):: supported
  character(len=*),intent(out):: reason
+ integer,optional,intent(in):: closure_deep,closure_shallow
 
  supported = .false.
  reason    = ''
@@ -159,10 +163,13 @@
     case('cu_ntiedtke')
        supported = .true.
     case('cu_grell_freitas')
-       reason = 'convective MICM gas transport is not qualified yet for this convection scheme (#41); '// &
-                'use cu_ntiedtke'
+       supported = .true.
+       if(present(closure_deep)) supported = closure_deep == 0
+       if(present(closure_shallow)) supported = supported .and. closure_shallow == 8
+       if(.not.supported) reason = 'Grell-Freitas gas transport requires config_gfconv_closure_deep = 0 '// &
+                                   'and config_gfconv_closure_shallow = 8'
     case default
-       reason = 'no MICM gas adapter for this convection scheme; use cu_ntiedtke'
+       reason = 'no MICM gas adapter for this convection scheme; use cu_ntiedtke or cu_grell_freitas'
  end select
 
  if(supported .and. trim(convection_scheme) /= 'off') then
@@ -172,7 +179,7 @@
                    'default (#41); set config_conv_interval = ''none'''
     elseif(nthreads > 1) then
        supported = .false.
-       reason    = 'OpenMP threading is not qualified for MICM gas transport; run with one thread'
+       reason    = transport_thread_reason
     endif
  endif
 
@@ -314,6 +321,29 @@
  end subroutine cu_gas_cache_store_ntiedtke_column
 
 !=================================================================================================================
+ subroutine cu_gas_cache_store_gf_column(iCell,flux,detrainment,water,qv,ok)
+!=================================================================================================================
+!Store one operator, even when both updrafts are present. A mixed column contributes to both census counts
+!but only once to the active column count and the transport budget.
+ integer,intent(in):: iCell
+ real(kind=RKIND),intent(in):: flux(:,:),detrainment(:,:),water(:,:),qv(:)
+ logical,intent(out):: ok
+ real(kind=RKIND):: Mu(size(qv)+1,2),Du(size(qv),2),Nd(size(qv)+1,1),Dd(size(qv),1)
+ logical:: stored,deep,shallow
+
+ call cu_gas_gf_plumes(flux,detrainment,water,qv,Mu,Du,Nd,Dd,ok)
+ call cu_gas_cache_store_column(iCell,Mu,Du,Nd,Dd,stored)
+ ok = ok .and. stored
+ if(.not.ok) return
+ deep = any(Mu(:,1) > 0._RKIND) .or. any(Nd > 0._RKIND)
+ shallow = any(Mu(:,2) > 0._RKIND)
+ if(deep) ktype_cache(iCell) = 1
+ if(shallow) ktype_cache(iCell) = 2
+ if(deep .and. shallow) ktype_cache(iCell) = deep_and_shallow
+
+ end subroutine cu_gas_cache_store_gf_column
+
+!=================================================================================================================
  logical function cu_gas_cache_complete()
 !=================================================================================================================
 !true when every column of the cache was stored since the last refresh (false without a cache).
@@ -336,8 +366,8 @@
     call physics_error_fatal('[transport] CU: the convection scheme did not store the MICM gas operator of '// &
                              'every column before the refresh')
  census_last(1) = count(stored_cache)
- census_last(2) = count(ktype_cache == 1)
- census_last(3) = count(ktype_cache == 2)
+ census_last(2) = count(ktype_cache == 1 .or. ktype_cache == deep_and_shallow)
+ census_last(3) = count(ktype_cache == 2 .or. ktype_cache == deep_and_shallow)
  census_last(4) = count(ktype_cache == 3)
  census_last(5) = sum(nclosed_cache)
  stored_cache(:)  = .false.
@@ -465,6 +495,70 @@
  end subroutine cu_gas_operator
 
 !=================================================================================================================
+ pure elemental real(kind=RKIND) function dry_detrainment(dm,em,fe,fin,fout,inflow,outflow) result(d)
+!=================================================================================================================
+!Detrain the leaving plume's air (entering air at the plume end). Reconcile the dry flux difference with
+!environmental entrainment. The same expression applies in the direction of travel of either plume.
+ real(kind=RKIND),intent(in):: dm,em,fe,fin,fout,inflow,outflow
+ real(kind=RKIND):: exported
+
+ exported = merge(fout,fin,outflow > 0._RKIND)*dm
+ d = exported + max(0._RKIND,fe*em-exported-(outflow-inflow))
+ end function dry_detrainment
+
+!=================================================================================================================
+ pure subroutine cu_gas_gf_plumes(flux,detrainment,water,qv,Mu,Du,Nd,Dd,ok)
+!=================================================================================================================
+!Grell-Freitas exports (layer,plume) in bottom-up order: deep and shallow updrafts, then the deep downdraft.
+!Flux on cup level k crosses the lower face of layer k. The scheme already accounts for the plume ends.
+!Check continuity in moist units before converting. Unlike new Tiedtke, GF uses mixing ratios (see cup_env
+!and cup_up_moisture), including condensate in the updraft. A dry face with zero water is valid.
+ use,intrinsic:: ieee_arithmetic,only: ieee_is_finite
+ real(kind=RKIND),intent(in):: flux(:,:),detrainment(:,:),water(:,:),qv(:)
+ real(kind=RKIND),intent(out):: Mu(:,:),Du(:,:),Nd(:,:),Dd(:,:)
+ logical,intent(out):: ok
+ real(kind=RKIND):: moist(size(qv)+1,3),entrain(size(qv),3),fraction(size(qv)+1,3),fe(size(qv))
+ integer:: nz,k,p
+
+ nz = size(qv)
+ Mu = 0._RKIND
+ Du = 0._RKIND
+ Nd = 0._RKIND
+ Dd = 0._RKIND
+ ok = nz > 0 .and. all(shape(flux) == [nz,3]) .and. all(shape(detrainment) == [nz,3]) .and. &
+      all(shape(water) == [nz,3]) .and. all(shape(Mu) == [nz+1,2]) .and. all(shape(Du) == [nz,2]) .and. &
+      all(shape(Nd) == [nz+1,1]) .and. all(shape(Dd) == [nz,1])
+ if(ok) ok = all(ieee_is_finite(qv))
+ if(ok) ok = all(qv >= 0._RKIND)
+ if(.not.ok) return
+
+ moist(1:nz,:) = flux
+ moist(nz+1,:) = 0._RKIND
+ call cu_gas_operator(moist(:,1:2),detrainment(:,1:2),moist(:,3:3),detrainment(:,3:3), &
+                      entrain(:,1:2),entrain(:,3:3),ok)
+ if(.not.ok) return
+ fe = 1._RKIND/(1._RKIND+qv)
+ fraction = 1._RKIND
+ do p = 1,3
+    do k = 1,nz
+       if(flux(k,p) == 0._RKIND) cycle
+       ok = ieee_is_finite(water(k,p))
+       if(ok) ok = water(k,p) >= 0._RKIND
+       if(.not.ok) return
+       fraction(k,p) = 1._RKIND/(1._RKIND+water(k,p))
+    enddo
+ enddo
+ Mu = fraction(:,1:2)*moist(:,1:2)
+ Nd = fraction(:,3:3)*moist(:,3:3)
+ do p = 1,2
+    Du(:,p) = dry_detrainment(detrainment(:,p),entrain(:,p),fe,fraction(1:nz,p),fraction(2:nz+1,p), &
+                              Mu(1:nz,p),Mu(2:nz+1,p))
+ enddo
+ Dd(:,1) = dry_detrainment(detrainment(:,3),entrain(:,3),fe,fraction(2:nz+1,3),fraction(1:nz,3), &
+                           Nd(2:nz+1,1),Nd(1:nz,1))
+ end subroutine cu_gas_gf_plumes
+
+!=================================================================================================================
  pure subroutine cu_gas_ntiedtke_plumes(mfu,mfd,detru,detrd,qtu,qtd,qv,Mu,Du,Nd,Dd,nclosed,ok)
 !=================================================================================================================
 !one column of new Tiedtke's final plumes, as cu_ntiedtke_driver exports them, as the dry updraft and downdraft
@@ -525,7 +619,7 @@
  real(kind=RKIND),dimension(size(mfu)):: Dum,Ddm   ! moist detrainment in layers [kg m-2 s-1]
  real(kind=RKIND),dimension(size(mfu)):: Eum,Edm   ! moist entrainment in layers [kg m-2 s-1]
  real(kind=RKIND),dimension(size(mfu)):: fe        ! environment's dry fraction in layers
- real(kind=RKIND):: fuo,fdo,raised,tol
+ real(kind=RKIND):: raised,tol
  integer:: k,nz
 
  nz = size(mfu)
@@ -612,14 +706,8 @@
  enddo
  Mu(:,1) = fu(:)*Mm(:)
  Nd(:,1) = fd(:)*Nm(:)
- do k = 1, nz
-    fuo = fu(k)
-    if(Mm(k+1) > 0._RKIND) fuo = fu(k+1)
-    fdo = fd(k+1)
-    if(Nm(k) > 0._RKIND) fdo = fd(k)
-    Du(k,1) = fuo*Dum(k) + max(0._RKIND,fe(k)*Eum(k)-fuo*Dum(k)-(Mu(k+1,1)-Mu(k,1)))
-    Dd(k,1) = fdo*Ddm(k) + max(0._RKIND,fe(k)*Edm(k)-fdo*Ddm(k)-(Nd(k,1)-Nd(k+1,1)))
- enddo
+ Du(:,1) = dry_detrainment(Dum,Eum,fe,fu(1:nz),fu(2:nz+1),Mu(1:nz,1),Mu(2:nz+1,1))
+ Dd(:,1) = dry_detrainment(Ddm,Edm,fe,fd(2:nz+1),fd(1:nz),Nd(2:nz+1,1),Nd(1:nz,1))
 
  end subroutine cu_gas_ntiedtke_plumes
 

@@ -13,7 +13,7 @@
  use mpas_log,only: mpas_log_write
  use mpas_atmphys_tracer_column,only: transport_budget_t,budget_reset,budget_accumulate,column_dry_mass
  use mpas_atmphys_pbl_gas,only: pbl_gas_init,pbl_gas_enabled,pbl_gas_active,pbl_gas_apply,pbl_gas_finalize, &
-                                pbl_gas_begin_step,pbl_gas_refresh_time
+                                pbl_gas_begin_step,pbl_gas_refresh_time,pbl_gas_mynn_census,pbl_gas_mynn_updrafts
  use mpas_atmphys_cu_gas ,only: cu_gas_init ,cu_gas_enabled ,cu_gas_active ,cu_gas_apply ,cu_gas_finalize, &
                                 cu_gas_begin_step,cu_gas_refresh_time,cu_gas_census
 
@@ -332,7 +332,8 @@
 !ranks, so every rank must call this. time_s is the model time [s] since the start of the run.
  type(dm_info),intent(in):: dminfo
  real(kind=RKIND),intent(in):: time_s
- integer:: n
+ integer:: n,counts(2)
+ real(kind=RKIND):: local(2),global(2)
 
  if(.not.tracer_transport_enabled()) return
  do n = 1, nTransport
@@ -340,6 +341,13 @@
     if(cu_gas_enabled() ) call log_budget_line('CU' ,n,bud_cu (n),dminfo,time_s)
  enddo
  if(cu_gas_enabled()) call log_census_line(dminfo,time_s)
+ if(pbl_gas_mynn_updrafts()) then
+    call pbl_gas_mynn_census(counts)
+    local = real(counts,kind=RKIND)
+    call mpas_dmpar_sum_real_array(dminfo,2,local,global)
+    call mpas_log_write('[transport] MYNN t='//r2s(time_s)// &
+       ' updraft='//i2s(nint(global(1)))//' reversed='//i2s(nint(global(2))))
+ endif
 
  end subroutine tracer_transport_log_budget
 

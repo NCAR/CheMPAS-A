@@ -1042,10 +1042,11 @@
     if(allocated(awdn_gas_p)) then
        call pbl_gas_cache_store_mynn_plumes(i,awup_gas_p(i,kts:kte,j,:),entup_gas_p(i,kts:kte,j,:), &
                                             rho_p(i,kts:kte,j),qv_p(i,kts:kte,j),dz_p(i,kts:kte,j),ok, &
-                                            awdn_gas_p(i,kts:kte,j,:),entdn_gas_p(i,kts:kte,j,:))
+                                            awdn_gas_p(i,kts:kte,j,:),entdn_gas_p(i,kts:kte,j,:),hfx_p(i,j),qfx_p(i,j))
     elseif(allocated(awup_gas_p)) then
        call pbl_gas_cache_store_mynn_plumes(i,awup_gas_p(i,kts:kte,j,:),entup_gas_p(i,kts:kte,j,:), &
-                                            rho_p(i,kts:kte,j),qv_p(i,kts:kte,j),dz_p(i,kts:kte,j),ok)
+                                            rho_p(i,kts:kte,j),qv_p(i,kts:kte,j),dz_p(i,kts:kte,j),ok, &
+                                            hfx=hfx_p(i,j),qfx=qfx_p(i,j))
     endif
     if(.not.ok) call physics_error_fatal('[transport] PBL: invalid MYNN mass-flux plumes for MICM gases '// &
                                          '(negative or non-finite flux, mixing fraction outside [0,1), '// &

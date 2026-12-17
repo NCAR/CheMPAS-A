@@ -20,7 +20,7 @@
  use module_cu_kfeta
  use module_cu_tiedtke
  use module_cu_ntiedtke,only: cu_ntiedtke_driver
- use mpas_atmphys_cu_gas,only: cu_gas_enabled,cu_gas_cache_store_ntiedtke_column
+ use mpas_atmphys_cu_gas,only: cu_gas_enabled,cu_gas_cache_store_ntiedtke_column,cu_gas_cache_store_gf_column
 
  implicit none
  private
@@ -445,6 +445,8 @@
 
  integer:: i,j
  integer:: icount,initflag
+ type(gf_gas_level),allocatable:: gf_gas(:,:,:,:)
+ logical:: ok
 
  real(kind=RKIND):: dx
 
@@ -503,6 +505,7 @@
  convection_select: select case(convection_scheme)
 
     case ("cu_grell_freitas")
+       if(cu_gas_enabled()) allocate(gf_gas(kts:kte,3,its:ite,jts:jte))
        call mpas_timer_start('Grell-Freitas')
        call cu_grell_freitas( &
              itimestep       = itimestep              , dt            = dt_dyn          , &
@@ -530,11 +533,21 @@
              ichoice_deep    = gfconv_closure_deep                                      , &
              ichoice_shallow = gfconv_closure_shallow                                   , &
              ishallow_g3     = ishallow                                                 , &
+             gas             = gf_gas                                                   , &
              ids = ids , ide = ide , jds = jds , jde = jde , kds = kds , kde = kde      , &
              ims = ims , ime = ime , jms = jms , jme = jme , kms = kds , kme = kme      , &
              its = its , ite = ite , jts = jts , jte = jte , kts = kts , kte = kte        &
                             )
        call mpas_timer_stop('Grell-Freitas')
+       if(allocated(gf_gas)) then
+          do j = jts,jte
+          do i = its,ite
+             call cu_gas_cache_store_gf_column(i,gf_gas(:,:,i,j)%flux,gf_gas(:,:,i,j)%detrainment, &
+                                               gf_gas(:,:,i,j)%water,qv_p(i,kts:kte,j),ok)
+             if(.not.ok) call invalid_plumes(mesh,i,'Grell-Freitas')
+          enddo
+          enddo
+       endif
 
     case ("cu_kain_fritsch")
        if(itimestep == 1) then
@@ -633,7 +646,8 @@
              its = its , ite = ite , jts = jts , jte = jte , kts = kts , kte = kte   &
                               )
        call mpas_timer_stop('cu_ntiedtke')
-       if(cu_gas_enabled()) call cu_gas_store_ntiedtke(its,ite)
+       if(errflg /= 0) call physics_error_fatal('cu_ntiedtke: '//trim(errmsg))
+       if(cu_gas_enabled()) call cu_gas_store_ntiedtke(mesh,its,ite)
 
     case default
 
@@ -1127,13 +1141,12 @@
  end subroutine update_convection_step2
 
 !=================================================================================================================
- subroutine cu_gas_store_ntiedtke(its,ite)
+ subroutine cu_gas_store_ntiedtke(mesh,its,ite)
 !=================================================================================================================
 !hand this convection call's new Tiedtke plumes to the MICM gas convective transport, per owned column, with the
-!water vapor mixing ratio qv_p that the scheme received. An invalid export stops the model and names the column by
-!its local cell index on this rank.
+!water vapor mixing ratio qv_p that the scheme received.
+ type(mpas_pool_type),intent(in):: mesh
  integer,intent(in):: its,ite
- character(len=StrKIND):: cell
  logical:: ok
  integer:: i,j
 
@@ -1142,17 +1155,26 @@
     call cu_gas_cache_store_ntiedtke_column(i,ktype_gas_p(i,j),mfu_gas_p(i,kts:kte,j),mfd_gas_p(i,kts:kte,j), &
                                             detru_gas_p(i,kts:kte,j),detrd_gas_p(i,kts:kte,j),                 &
                                             qtu_gas_p(i,kts:kte,j),qtd_gas_p(i,kts:kte,j),qv_p(i,kts:kte,j),ok)
-    if(.not.ok) then
-       write(cell,'(i0)') i
-       call physics_error_fatal('[transport] CU: invalid new Tiedtke plumes for MICM gases in local cell '// &
-                                trim(cell)//' of this rank: a flux, detrainment or humidity is not finite or '// &
-                                'has the wrong sign, flux or downdraft detrainment is nonzero at the model top, '// &
-                                'or plume water on a face with flux is not finite or lies outside [0,1).')
-    endif
+    if(.not.ok) call invalid_plumes(mesh,i,'new Tiedtke')
  enddo
  enddo
 
  end subroutine cu_gas_store_ntiedtke
+
+!=================================================================================================================
+ subroutine invalid_plumes(mesh,i,scheme)
+!=================================================================================================================
+ type(mpas_pool_type),intent(in):: mesh
+ integer,intent(in):: i
+ character(len=*),intent(in):: scheme
+ integer,dimension(:),pointer:: indexToCellID
+ character(len=StrKIND):: message
+
+ call mpas_pool_get_array(mesh,'indexToCellID',indexToCellID)
+ write(message,'(a,i0,a,i0,a)') '[transport] CU: invalid '//scheme//' plumes for MICM gases in local cell ', &
+     i,' (global cell ',indexToCellID(i),'). Check plume fluxes, humidity and entrainment/detrainment continuity.'
+ call physics_error_fatal(trim(message))
+ end subroutine invalid_plumes
 
 !=================================================================================================================
  end module mpas_atmphys_driver_convection

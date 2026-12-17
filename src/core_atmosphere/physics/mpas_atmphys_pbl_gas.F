@@ -12,13 +12,14 @@
  use mpas_log,only: mpas_log_write
  use mpas_atmphys_pbl_diffusion,only: pbl_diffuse_column
  use mpas_atmphys_pbl_edmf,only: pbl_edmf_updraft_fluxes,pbl_edmf_downdraft_fluxes,pbl_edmf_column
- use mpas_atmphys_tracer_column,only: tracer_transport_check_capability,transport_operator_valid
+ use mpas_atmphys_tracer_column,only: tracer_transport_check_capability,transport_operator_valid,transport_thread_reason
  use mpas_atmphys_utilities,only: physics_error_fatal
  use bl_mynn,only: mynn_edmf_nup,mynn_edmf_ndown
 
  implicit none
  private
  public:: pbl_gas_init,               &
+          pbl_gas_mynn_census,        &
           pbl_gas_capability,         &
           pbl_gas_exchange,           &
           pbl_gas_exchange_faces,     &
@@ -61,14 +62,15 @@
 !stores each updraft's and downdraft's dry mass flux and mass-consistent entrainment
 !(pbl_gas_cache_store_mynn_plumes), and pbl_gas_apply follows the diffusion with the plume transport of
 !mpas_atmphys_pbl_edmf, rebuilt from the post-chemistry gases. Any config_pbl_interval is supported. With
-!parameterized convection active, an active PBL scheme is supported only as YSU with new Tiedtke, with
-!config_micm_convective_transport on (pbl_gas_capability).
+!parameterized convection active, enable convective gas transport and pair YSU with new Tiedtke or MYNN
+!updraft EDMF with Grell-Freitas (pbl_gas_capability).
 
 
  logical,save:: enabled = .false.
  logical,save:: mynn_updrafts = .false.
  logical,save:: mynn_downdrafts = .false.
  real(kind=RKIND),dimension(:,:),allocatable,save:: g_cache   ! (nVertLevels+1,nCellsSolve)
+ integer,dimension(:),allocatable,save:: updraft_state        ! 0 absent, 1 active, -1 reversed by heat limiter
  logical,dimension(:),allocatable,save:: mask_cache            ! (nCellsSolve)
  real(kind=RKIND),dimension(:,:,:),allocatable,save:: mu_cache ! (nVertLevels+1,nup,nCellsSolve) plume mass flux
  real(kind=RKIND),dimension(:,:,:),allocatable,save:: eu_cache ! (nVertLevels,nup,nCellsSolve) plume entrainment
@@ -131,7 +133,7 @@
  threads = 1
  if(associated(nThreads)) threads = nThreads
  call pbl_gas_capability(pbl_scheme,sfclayer_scheme,pbl_interval,convection_scheme,cu_transport,threads, &
-                         supported,reason)
+                         supported,reason,edmf,edmf_dd)
  call tracer_transport_check_capability('PBL',.true.,pbl_scheme,supported,reason)
  enabled = trim(pbl_scheme) /= 'off'
  if(enabled) call mpas_log_write('[transport] PBL: gas operator refreshed at each PBL call (config_pbl_interval = '// &
@@ -161,12 +163,12 @@
 
 !=================================================================================================================
  pure subroutine pbl_gas_capability(pbl_scheme,sfclayer_scheme,pbl_interval,convection_scheme,cu_transport, &
-                                     nthreads,supported,reason)
+                                     nthreads,supported,reason,edmf,edmf_dd)
 !=================================================================================================================
 !qualified PBL configurations for MICM gas transport: YSU and MYNN in every mass-flux mode, at any
 !PBL interval (the held operator is applied every step, pbl_gas_begin_step). pbl_interval is accepted
 !so interval-specific restrictions can be stated here; none is needed today. With parameterized convection
-!active, an active PBL scheme is qualified only as YSU with new Tiedtke, and only when the gases are also
+!active, pair YSU with new Tiedtke or MYNN updraft EDMF with Grell-Freitas, and only when the gases are also
 !convected (cu_transport, config_micm_convective_transport), so that no gas is mixed by the PBL scheme and left
 !unconvected where the meteorology is convected; an unqualified pair is reported before the convective option,
 !which would not make it supported. OpenMP threading of the transport is not qualified.
@@ -175,6 +177,13 @@
  integer,intent(in):: nthreads
  logical,intent(out):: supported
  character(len=*),intent(out):: reason
+ integer,optional,intent(in):: edmf,edmf_dd
+ logical:: mynn_gf,default_edmf
+
+ mynn_gf = pbl_scheme == 'bl_mynn' .and. convection_scheme == 'cu_grell_freitas'
+ default_edmf = .true.
+ if(present(edmf)) default_edmf = edmf == 1
+ if(present(edmf_dd)) default_edmf = default_edmf .and. edmf_dd == 0
 
  supported = .false.
  reason    = ''
@@ -193,19 +202,21 @@
     if(trim(sfclayer_scheme) == 'off') then
        supported = .false.
        reason    = 'an active PBL scheme requires a surface layer scheme'
-    elseif(trim(convection_scheme) /= 'off' .and. &
+    elseif(mynn_gf .and. .not.default_edmf) then
+       supported = .false.
+       reason = 'MYNN with Grell-Freitas gas transport requires config_mynn_edmf = 1 and config_mynn_edmf_dd = 0'
+    elseif(trim(convection_scheme) /= 'off' .and. .not.mynn_gf .and. &
            .not.(trim(pbl_scheme) == 'bl_ysu' .and. trim(convection_scheme) == 'cu_ntiedtke')) then
        supported = .false.
        reason    = 'this PBL and convection scheme pair is not qualified yet for MICM gas transport (#41); '// &
-                   'use bl_ysu with cu_ntiedtke, or set config_convection_scheme = ''off'' '// &
-                   '(convection-resolving configurations)'
+                   'use bl_ysu with cu_ntiedtke, bl_mynn with cu_grell_freitas or config_convection_scheme = ''off'''
     elseif(trim(convection_scheme) /= 'off' .and. .not.cu_transport) then
        supported = .false.
        reason    = 'parameterized convection is active but convective MICM gas transport is off; '// &
                    'set config_micm_convective_transport = .true.'
     elseif(nthreads > 1) then
        supported = .false.
-       reason    = 'OpenMP threading is not qualified for MICM gas transport; run with one thread'
+       reason    = transport_thread_reason
     endif
  endif
 
@@ -284,6 +295,7 @@
 
  if(allocated(g_cache)   ) deallocate(g_cache)
  if(allocated(mask_cache)) deallocate(mask_cache)
+ if(allocated(updraft_state)) deallocate(updraft_state)
  if(allocated(mu_cache)  ) deallocate(mu_cache)
  if(allocated(eu_cache)  ) deallocate(eu_cache)
  if(allocated(nd_cache)  ) deallocate(nd_cache)
@@ -293,6 +305,8 @@
  mask_cache(:) = .false.
  if(present(nup)) then
     if(nup > 0) then
+       allocate(updraft_state(ncells))
+       updraft_state = 0
        allocate(mu_cache(nlevels+1,nup,ncells),eu_cache(nlevels,nup,ncells))
        mu_cache(:,:,:) = 0._RKIND
        eu_cache(:,:,:) = 0._RKIND
@@ -351,21 +365,43 @@
  end subroutine pbl_gas_cache_store_mynn_column
 
 !=================================================================================================================
- subroutine pbl_gas_cache_store_mynn_plumes(iCell,aw_up,ent_up,rho,qv,dz,ok,aw_dn,ent_dn)
+ subroutine pbl_gas_cache_store_mynn_plumes(iCell,aw_up,ent_up,rho,qv,dz,ok,aw_dn,ent_dn,hfx,qfx)
 !=================================================================================================================
 !store this step's MYNN updraft plumes for column iCell, after pbl_gas_cache_store_mynn_column: per plume, the
 !exported area-weighted velocity aw_up(k,:) on the top face of layer k and mixing fraction ent_up(k,:), with the
 !dry density rho/(1+qv) (pbl_edmf_updraft_fluxes); and, when the cache holds downdrafts, aw_dn(k,:) (downward,
 !bottom face of layer k) and ent_dn(k,:) (pbl_edmf_downdraft_fluxes), which must then be present. An invalid
 !column (ok = .false.) is left inactive; the caller decides whether to stop.
+ use,intrinsic:: ieee_arithmetic,only: ieee_is_finite
  integer,intent(in):: iCell
  real(kind=RKIND),intent(in),dimension(:,:):: aw_up,ent_up   ! (nVertLevels,nup)
  real(kind=RKIND),intent(in),dimension(:):: rho,qv,dz
  logical,intent(out):: ok
+ real(kind=RKIND),intent(in),optional:: hfx,qfx
  real(kind=RKIND),intent(in),dimension(:,:),optional:: aw_dn,ent_dn   ! (nVertLevels,ndown)
- logical:: ok_dn
+ logical:: ok_dn,reversed
 
- call pbl_edmf_updraft_fluxes(aw_up,ent_up,rho/(1._RKIND+qv),dz,mu_cache(:,:,iCell),eu_cache(:,:,iCell),ok)
+!In the pinned MYNN, flt = hfx/(rho*cpm), but moisture can make fltv positive even with flt < 0.
+!DMP_mf then launches updrafts. With nonzero first-face flux, flx1 > 0 and its heat limiter multiplies
+!every plume area by fluxportion*flt/dz/flx1 < 0. Such a column has no positive updraft area for gas.
+!Recognize only this whole-column reversal, with the scheme's zero entrainment export and closed top.
+!Do not clip individual faces, change the host fluxes, or disable diffusion or actual downdrafts.
+ reversed = .false.
+ if(present(hfx) .and. present(qfx)) then
+    if(ieee_is_finite(hfx) .and. ieee_is_finite(qfx)) then
+       if(hfx < 0._RKIND .and. qfx > 0._RKIND .and. all(ieee_is_finite(aw_up)) .and. &
+          all(ieee_is_finite(ent_up))) reversed = any(aw_up(1,:) < 0._RKIND) .and. all(aw_up <= 0._RKIND) .and. &
+             all(aw_up(size(qv),:) == 0._RKIND) .and. all(ent_up == 0._RKIND)
+    endif
+ endif
+ updraft_state(iCell) = 0
+ if(reversed) then
+    call pbl_edmf_updraft_fluxes(0._RKIND*aw_up,ent_up,rho/(1._RKIND+qv),dz,mu_cache(:,:,iCell),eu_cache(:,:,iCell),ok)
+    if(ok) updraft_state(iCell) = -1
+ else
+    call pbl_edmf_updraft_fluxes(aw_up,ent_up,rho/(1._RKIND+qv),dz,mu_cache(:,:,iCell),eu_cache(:,:,iCell),ok)
+    if(ok .and. any(mu_cache(:,:,iCell) > 0._RKIND)) updraft_state(iCell) = 1
+ endif
  if(allocated(nd_cache)) then
     ok_dn = present(aw_dn) .and. present(ent_dn)
     if(ok_dn) call pbl_edmf_downdraft_fluxes(aw_dn,ent_dn,rho/(1._RKIND+qv),dz,nd_cache(:,:,iCell), &
@@ -380,6 +416,14 @@
  endif
 
  end subroutine pbl_gas_cache_store_mynn_plumes
+
+!=================================================================================================================
+ subroutine pbl_gas_mynn_census(counts)
+!Counts of columns in the held operator with a positive updraft or a reversed limiter, respectively.
+ integer,intent(out):: counts(2)
+ counts = 0
+ if(allocated(updraft_state)) counts = [count(updraft_state == 1),count(updraft_state == -1)]
+ end subroutine pbl_gas_mynn_census
 
 !=================================================================================================================
  logical function pbl_gas_mynn_updrafts()
@@ -501,6 +545,7 @@
 
  if(allocated(g_cache)   ) deallocate(g_cache)
  if(allocated(mask_cache)) deallocate(mask_cache)
+ if(allocated(updraft_state)) deallocate(updraft_state)
  if(allocated(mu_cache)  ) deallocate(mu_cache)
  if(allocated(eu_cache)  ) deallocate(eu_cache)
  if(allocated(nd_cache)  ) deallocate(nd_cache)

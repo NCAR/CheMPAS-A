@@ -2436,12 +2436,12 @@
 
                 <nml_option name="config_micm_pbl_transport" type="logical" default_value="false" in_defaults="false"
                      units="-"
-                     description="Vertically mix every independently transported MICM gas with the active PBL scheme's scalar exchange: YSU, or MYNN with or without its mass-flux scheme, at any config_pbl_interval (the operator from the last PBL call is applied every step), with one OpenMP thread. With parameterized convection active, only YSU with new Tiedtke (bl_ysu with cu_ntiedtke) is supported for an active PBL scheme, and only with config_micm_convective_transport = .true., so that the gases the PBL scheme mixes are also convected. Unsupported configurations stop at initialization."
+                     description="Vertically mix every independently transported MICM gas with the active PBL scheme's scalar exchange at any config_pbl_interval, with one OpenMP thread. With convection off, select YSU or MYNN with or without mass flux. With parameterized convection, set config_micm_convective_transport = .true. and pair bl_ysu with cu_ntiedtke or bl_mynn (config_mynn_edmf = 1, config_mynn_edmf_dd = 0) with cu_grell_freitas. Unsupported configurations stop at initialization."
                      possible_values=".true. or .false."/>
 
                 <nml_option name="config_micm_convective_transport" type="logical" default_value="false" in_defaults="false"
                      units="-"
-                     description="Transport every independently transported MICM gas by the active convection scheme's final updraft and downdraft, with compensating environmental motion: new Tiedtke (cu_ntiedtke) at the default config_conv_interval ('none': convection runs every model step), with one OpenMP thread. With config_convection_scheme = 'off' nothing is transported. Required for config_micm_pbl_transport with parameterized convection active, for an active PBL scheme. Unsupported configurations stop at initialization."
+                     description="Transport every independently transported MICM gas by the final convective plumes with compensating environmental motion. Select cu_ntiedtke or cu_grell_freitas (config_gfconv_closure_deep = 0, config_gfconv_closure_shallow = 8) with config_conv_interval = 'none' and one OpenMP thread. Convection off gives zero convective transport. Required for PBL gas transport with active parameterized convection. Unsupported configurations stop at initialization."
                      possible_values=".true. or .false."/>
 
                 <nml_option name="config_micm_transport_budget" type="logical" default_value="false" in_defaults="false"

@@ -26,6 +26,9 @@
           tracer_transport_check_capability, &
           transport_cache_validate
 
+ character(len=*),parameter,public:: transport_thread_reason = &
+    'OpenMP threading is not qualified for MICM gas transport; run with one thread'
+
 
 !Closed-column kernels shared by the MICM gas PBL and convective transport.
 !MPAS level k = 1 is at the ground; F(k) is the upward-positive tracer flux through the lower interface of

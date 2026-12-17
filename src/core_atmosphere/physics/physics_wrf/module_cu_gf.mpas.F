@@ -3,6 +3,15 @@
 
 MODULE module_cu_gf
 
+! Optional transport export on cup levels. Flux crosses the lower face of
+! model layer k, detrainment occurs in that layer (both kg m-2 s-1).
+! Water is the plume's total mixing ratio, kg per kg of dry air.
+ integer, parameter :: gf_deep=1, gf_shallow=2, gf_down=3
+ type :: gf_gas_level
+    real :: flux, detrainment, water
+ end type
+ type(gf_gas_level), parameter :: gf_empty = gf_gas_level(0.,0.,0.)
+
 !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
 !
 !     This convective parameterization is build to attempt     !
@@ -62,7 +71,7 @@ CONTAINS
               ,rthcuten,rqvcuten,rqccuten,rqicuten              &
               ,ims, ime, jms, jme, kms,kme                      &
               ,ids, ide, jds, jde, kds,kde                      &
-              ,its, ite, jts, jte, kts,kte)
+              ,its, ite, jts, jte, kts,kte,gas)
 
  implicit none
 
@@ -118,6 +127,7 @@ CONTAINS
  real,dimension(ims:ime,jms:jme),intent(inout):: hbot,htop,raincv,pratec,xmb_total,xmb_shallow
  real,dimension(ims:ime,kms:kme,jms:jme),intent(inout):: rthcuten,rqvcuten,rqccuten,rqicuten
  real,dimension(ims:ime,kms:kme,jms:jme),intent(inout),optional:: gdc,gdc2
+ type(gf_gas_level),optional,intent(out):: gas(kts:kte,3,its:ite,jts:jte)
 
 !local variables:
  character(len=50),dimension(its:ite):: ierrc
@@ -135,6 +145,7 @@ CONTAINS
  real,dimension(its:ite):: area_loc,dx_loc,tscl_kf
  real,dimension(its:ite):: xlandi
  real,dimension(its:ite):: xmb,xmbs
+ real,dimension(its:ite):: deep_scale
  real,dimension(its:ite):: ccn
  real,dimension(its:ite):: aaeq,cuten,psur,pret,ter11,zqexec,ztexec,pmean,umean,vmean
  real,dimension(its:ite,kts:kte):: zo,t2d,q2d,po,p2d,us,vs,rhoi,tn,qo,tshall,qshall
@@ -149,6 +160,7 @@ CONTAINS
  real,dimension (its:ite,1:ens4)         :: mconv
  real,dimension(its:ite,kts:kte,1:ens4)  :: omeg
 
+ if(present(gas)) gas = gf_empty
  itf = min(ite,ide-1)
  ktf = min(kte,kde-1)
  jtf = min(jte,jde-1)
@@ -396,9 +408,9 @@ CONTAINS
                  pri_ens,xlandi,gswi,subt,subq,xlv,r_v,cp,g,         &
                  ichoice_deep,ipr,jpr,ierrc,ens4,beta,autoconv,      &
                  aeroevap,itf,jtf,ktf,training,xmb,use_excess,its,   &
-                 ite,jts,jte,kts,kte)
+                 ite,jts,jte,kts,kte,gas)
  
-     call neg_check(j,subt,subq,dt,q2d,outq,outt,outqc,pret,its,ite,kts,kte,itf,ktf)
+     call neg_check(j,subt,subq,dt,q2d,outq,outt,outqc,pret,its,ite,kts,kte,itf,ktf,deep_scale)
 
     !... shallow convection:
     if(ishallow_g3 == 1 )then
@@ -408,7 +420,7 @@ CONTAINS
                zqexec,ccn,ccnclean,rhoi,dx_loc,area_loc,dhdt,kpbli,kbcons, &
                ktops,cupclws,k22s,xlandi,gswi,tscl_kf,xlv,r_v,cp,g,        &
                ichoice_shallow,0,0,ierrs,ierrcs,autoconv,itf,jtf,ktf,      & 
-               use_excess_sh,its,ite,jts,jte,kts,kte)
+               use_excess_sh,its,ite,jts,jte,kts,kte,gas)
 
        do i = its, ite
          xmb_shallow(i,j)   = xmbs(i)
@@ -429,6 +441,21 @@ CONTAINS
           if(kbcon(i) < hbot(i,j)) hbot(i,j) = kbcon(i) + .001
        endif
     enddo
+
+    ! Apply the same two limiters and final deep mask as the heat and water
+    ! feedback. xmb_total is diagnostic and precedes both limiters.
+    if(present(gas)) then
+       do i = its,itf
+          do n = gf_deep,gf_down,2
+             if(cuten(i) == 0.) then
+                gas(:,n,i,j) = gf_empty
+             else
+                gas(:,n,i,j)%flux = gas(:,n,i,j)%flux * deep_scale(i)
+                gas(:,n,i,j)%detrainment = gas(:,n,i,j)%detrainment * deep_scale(i)
+             endif
+          enddo
+       enddo
+    endif
 
     !... always save the tendencies of potential temperature, water vapor, cloud water, and cloud ice:
     do k = kts, kte
@@ -452,6 +479,22 @@ CONTAINS
 
  end subroutine cu_grell_freitas
 
+! The first internal face draws from layer 1. At ktop the scheme
+! replaces the ordinary detrainment by the entire arriving updraft.
+ pure subroutine gf_export_up(plume,ktop,xmb,zu,detr,qt)
+    type(gf_gas_level),intent(inout):: plume(:)
+    integer,intent(in):: ktop
+    real,intent(in):: xmb,zu(:),detr(:),qt(:)
+    integer:: k
+
+    do k = 2,ktop
+       plume(k)%flux = xmb * zu(k)
+       plume(k)%water = qt(k)
+       if(k < ktop) plume(k)%detrainment = xmb * detr(k)
+    enddo
+    plume(ktop)%detrainment = plume(ktop)%flux
+ end subroutine gf_export_up
+
 !-----------------------------------------------------------------------------------------------------------------
 
 #if defined(mpas)
@@ -470,7 +513,7 @@ CONTAINS
 #if ( WRF_DFI_RADAR == 1 )
               do_capsuppress,cap_suppress_j,                        &             
 #endif
-              use_excess,its,ite, jts,jte, kts,kte                  &
+              use_excess,its,ite, jts,jte, kts,kte,gas              &
                                                 )
 #else
    SUBROUTINE CUP_gf(zo,OUTQC,J,AAEQ,T,Q,Z1,sub_mas,                    &
@@ -487,7 +530,7 @@ CONTAINS
 #if ( WRF_DFI_RADAR == 1 )
               do_capsuppress,cap_suppress_j,                         &             
 #endif
-              use_excess,its,ite, jts,jte, kts,kte                                &
+              use_excess,its,ite, jts,jte, kts,kte,gas                            &
                                                 )
 #endif
 
@@ -499,6 +542,7 @@ CONTAINS
         its,ite, jts,jte, kts,kte,ipr,jpr,ens4
      integer, intent (in   )              ::                           &
         j,ensdim,maxiens,maxens,maxens2,maxens3,ichoice,iens
+     type(gf_gas_level),optional,intent(inout):: gas(kts:kte,3,its:ite,jts:jte)
   !
   ! 
   !
@@ -1979,6 +2023,20 @@ CONTAINS
       do i=its,itf
           if(ierr(i).eq.0) PRE(I)=MAX(PRE(I),0.)
       enddo
+! Use the single downdraft member of this port (maxens2=1). The
+! downdraft starts at jmin and all mass crossing face 2 exits in layer 1.
+      if(present(gas)) then
+         do i=its,itf
+            if(ierr(i) /= 0) cycle
+            call gf_export_up(gas(:,gf_deep,i,j),ktop(i),xmb(i),zuo(i,:),up_massdetro(i,:),qco(i,:))
+            do k=2,jmin(i)
+               gas(k,gf_down,i,j)%flux = xmb(i)*edto(i)*zdo(i,k)
+               gas(k,gf_down,i,j)%water = qrcdo(i,k)
+               if(k < jmin(i)) gas(k,gf_down,i,j)%detrainment = xmb(i)*edto(i)*dd_massdetro(i,k)
+            enddo
+            gas(1,gf_down,i,j)%detrainment = gas(2,gf_down,i,j)%flux
+         enddo
+      endif
 !
 !---------------------------done------------------------------
 !
@@ -3472,7 +3530,7 @@ CONTAINS
 
    END SUBROUTINE g3init
 
-   SUBROUTINE neg_check(j,subt,subq,dt,q,outq,outt,outqc,pret,its,ite,kts,kte,itf,ktf)
+   SUBROUTINE neg_check(j,subt,subq,dt,q,outq,outt,outqc,pret,its,ite,kts,kte,itf,ktf,scale)
 
    INTEGER,      INTENT(IN   ) ::            j,its,ite,kts,kte,itf,ktf
 
@@ -3489,6 +3547,7 @@ CONTAINS
         ,intent (in  )                   ::                                   &
         dt
      real :: thresh,qmem,qmemf,qmem2,qtest,qmem1
+     real,optional,intent(out) :: scale(its:ite)
      integer :: i,k
 !
 ! first do check on vertical heating rate
@@ -3524,7 +3583,8 @@ CONTAINS
          outt(i,k)=outt(i,k)*qmemf
          outqc(i,k)=outqc(i,k)*qmemf
       enddo
-      pret(i)=pret(i)*qmemf 
+      pret(i)=pret(i)*qmemf
+      if(present(scale)) scale(i)=qmemf
       enddo
 !
 ! check whether routine produces negative q's. This can happen, since 
@@ -3560,7 +3620,8 @@ CONTAINS
          outt(i,k)=outt(i,k)*qmemf
          outqc(i,k)=outqc(i,k)*qmemf
       enddo
-      pret(i)=pret(i)*qmemf 
+      pret(i)=pret(i)*qmemf
+      if(present(scale)) scale(i)=scale(i)*qmemf
       enddo
 
    END SUBROUTINE neg_check
@@ -4156,7 +4217,7 @@ CONTAINS
               xland,gsw,tscl_kf,              &
               xl,rv,cp,g,ichoice,ipr,jpr,ierr,ierrc,         &
               autoconv,itf,jtf,ktf,               &
-              use_excess,its,ite, jts,jte, kts,kte                                &
+              use_excess,its,ite, jts,jte, kts,kte,gas                            &
                                                 )
 #else
    SUBROUTINE CUP_gf_sh(xmb_out,zo,OUTQC,J,AAEQ,T,Q,Z1,                    &
@@ -4167,7 +4228,7 @@ CONTAINS
               xland,gsw,tscl_kf,              &
               xl,rv,cp,g,ichoice,ipr,jpr,ierr,ierrc,         &
               autoconv,itf,jtf,ktf,               &
-              use_excess,its,ite, jts,jte, kts,kte                                &
+              use_excess,its,ite, jts,jte, kts,kte,gas                            &
                                                 )
 #endif
 
@@ -4179,6 +4240,7 @@ CONTAINS
         its,ite, jts,jte, kts,kte,ipr,jpr
      integer, intent (in   )              ::                           &
         j,ichoice
+     type(gf_gas_level),optional,intent(inout):: gas(kts:kte,3,its:ite,jts:jte)
   !
   ! 
   !
@@ -4188,13 +4250,14 @@ CONTAINS
   ! outtem = output temp tendency (per s)
   ! outq   = output q tendency (per s)
   ! outqc  = output qc tendency (per s)
-  ! pre    = output precip
+  ! Shallow convection leaves the deep precipitation for the driver's cuten mask.
+     real, dimension(its:ite),intent(in) :: pre
      real,    dimension (its:ite,kts:kte)                              &
         ,intent (inout  )                   ::                           &
         cupclws,OUTT,OUTQ,OUTQC
      real,    dimension (its:ite)                                      &
         ,intent (out  )                   ::                           &
-        pre,xmb_out
+        xmb_out
      integer,    dimension (its:ite)                                   &
         ,intent (out  )                   ::                           &
         kbcon,ktop,k22
@@ -5068,6 +5131,8 @@ CONTAINS
           endif
           enddo
           xmb_out(i)=xmb(i)
+          if(present(gas)) call gf_export_up(gas(:,gf_shallow,i,j),ktop(i),xmb_out(i), &
+                                             zuo(i,:),up_massdetro(i,:),qco(i,:))
 ! 
 ! final tendencies
 !
