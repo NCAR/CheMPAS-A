@@ -497,8 +497,9 @@
 !=================================================================================================================
  pure elemental real(kind=RKIND) function dry_detrainment(dm,em,fe,fin,fout,inflow,outflow) result(d)
 !=================================================================================================================
-!Detrain the leaving plume's air (entering air at the plume end). Reconcile the dry flux difference with
-!environmental entrainment. The same expression applies in the direction of travel of either plume.
+!Grell-Freitas: detrain the leaving plume's air (entering air at the plume end). Reconcile the dry
+!flux difference with environmental entrainment in the direction of travel. Keep the original scalar
+!expressions in cu_gas_ntiedtke_plumes to preserve its floating-point evaluation order.
  real(kind=RKIND),intent(in):: dm,em,fe,fin,fout,inflow,outflow
  real(kind=RKIND):: exported
 
@@ -619,7 +620,7 @@
  real(kind=RKIND),dimension(size(mfu)):: Dum,Ddm   ! moist detrainment in layers [kg m-2 s-1]
  real(kind=RKIND),dimension(size(mfu)):: Eum,Edm   ! moist entrainment in layers [kg m-2 s-1]
  real(kind=RKIND),dimension(size(mfu)):: fe        ! environment's dry fraction in layers
- real(kind=RKIND):: raised,tol
+ real(kind=RKIND):: fuo,fdo,raised,tol
  integer:: k,nz
 
  nz = size(mfu)
@@ -706,8 +707,14 @@
  enddo
  Mu(:,1) = fu(:)*Mm(:)
  Nd(:,1) = fd(:)*Nm(:)
- Du(:,1) = dry_detrainment(Dum,Eum,fe,fu(1:nz),fu(2:nz+1),Mu(1:nz,1),Mu(2:nz+1,1))
- Dd(:,1) = dry_detrainment(Ddm,Edm,fe,fd(2:nz+1),fd(1:nz),Nd(2:nz+1,1),Nd(1:nz,1))
+ do k = 1, nz
+    fuo = fu(k)
+    if(Mm(k+1) > 0._RKIND) fuo = fu(k+1)
+    fdo = fd(k+1)
+    if(Nm(k) > 0._RKIND) fdo = fd(k)
+    Du(k,1) = fuo*Dum(k) + max(0._RKIND,fe(k)*Eum(k)-fuo*Dum(k)-(Mu(k+1,1)-Mu(k,1)))
+    Dd(k,1) = fdo*Ddm(k) + max(0._RKIND,fe(k)*Edm(k)-fdo*Ddm(k)-(Nd(k,1)-Nd(k+1,1)))
+ enddo
 
  end subroutine cu_gas_ntiedtke_plumes
 
