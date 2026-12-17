@@ -2441,7 +2441,7 @@
 
                 <nml_option name="config_micm_convective_transport" type="logical" default_value="false" in_defaults="false"
                      units="-"
-                     description="Transport every independently transported MICM gas by the final convective plumes with compensating environmental motion. Select cu_ntiedtke or cu_grell_freitas (config_gfconv_closure_deep = 0, config_gfconv_closure_shallow = 8) with config_conv_interval = 'none' and one OpenMP thread. Convection off gives zero convective transport. Required for PBL gas transport with active parameterized convection. Unsupported configurations stop at initialization."
+                     description="Transport every independently transported MICM gas by the final convective plumes with compensating environmental motion. Select cu_ntiedtke or cu_grell_freitas (config_gfconv_closure_deep = 0, config_gfconv_closure_shallow = 8) with one OpenMP thread. Set config_conv_interval to 'none' or at least one model step. The operator is refreshed at convection calls and applied to the current gases every model step. Convection off gives zero convective transport. Required for PBL gas transport with active parameterized convection. Unsupported configurations stop at initialization."
                      possible_values=".true. or .false."/>
 
                 <nml_option name="config_micm_transport_budget" type="logical" default_value="false" in_defaults="false"

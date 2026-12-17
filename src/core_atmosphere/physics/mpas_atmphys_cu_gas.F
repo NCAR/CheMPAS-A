@@ -36,8 +36,8 @@
           cu_gas_refresh_time
 
 
-!Convective transport of MICM gases, with config_micm_convective_transport. New Tiedtke and Grell-Freitas at the default
-!convection interval with one OpenMP thread; convection off is a supported zero-transport case (cu_gas_capability).
+!Convective transport of MICM gases, with config_micm_convective_transport. New Tiedtke and Grell-Freitas with a
+!convection interval of at least one model step and one OpenMP thread; convection off transports nothing.
 !Interface used by mpas_atmphys_tracer_transport:
 !   cu_gas_init(block,nTransport)   resolve the scheme and check capability, once after chemistry_init
 !   cu_gas_enabled()                true when convective gas transport can act in any column
@@ -96,6 +96,8 @@
 !=================================================================================================================
  subroutine cu_gas_init(block,nTransport)
 !=================================================================================================================
+!physics_run_init has already resolved the alarm interval (including 'none') and model step in seconds.
+ use mpas_atmphys_vars,only: dt_cu,dt_dyn
 !block gives configs, structs and dimensions; nTransport is the number of independently transported gases.
  type(block_type),intent(in):: block
  integer,intent(in):: nTransport
@@ -129,7 +131,7 @@
  if(associated(nThreads)) threads = nThreads
  call mpas_pool_get_config(block%configs,'config_gfconv_closure_deep',closure_deep)
  call mpas_pool_get_config(block%configs,'config_gfconv_closure_shallow',closure_shallow)
- call cu_gas_capability(convection_scheme,conv_interval,threads,supported,reason,closure_deep,closure_shallow)
+ call cu_gas_capability(convection_scheme,dt_cu,dt_dyn,threads,supported,reason,closure_deep,closure_shallow)
  call tracer_transport_check_capability('CU',.true.,convection_scheme,supported,reason)
  enabled = trim(convection_scheme) /= 'off'
  if(enabled) call mpas_log_write('[transport] CU: '//trim(convection_scheme)//' gas operator refreshed at each '// &
@@ -145,11 +147,12 @@
  end subroutine cu_gas_init
 
 !=================================================================================================================
- pure subroutine cu_gas_capability(convection_scheme,conv_interval,nthreads,supported,reason,closure_deep,closure_shallow)
+ pure subroutine cu_gas_capability(convection_scheme,interval,dt,nthreads,supported,reason,closure_deep,closure_shallow)
 !=================================================================================================================
 !Check the scheme and its closures before the interval and thread count.
 !Omitted closure options denote the Registry defaults.
- character(len=*),intent(in):: convection_scheme,conv_interval
+ character(len=*),intent(in):: convection_scheme
+ real(kind=RKIND),intent(in):: interval,dt
  integer,intent(in):: nthreads
  logical,intent(out):: supported
  character(len=*),intent(out):: reason
@@ -173,10 +176,9 @@
  end select
 
  if(supported .and. trim(convection_scheme) /= 'off') then
-    if(trim(conv_interval) /= 'none') then
+    if(interval < dt) then
        supported = .false.
-       reason    = 'convective MICM gas transport is not qualified yet at a convection interval other than the '// &
-                   'default (#41); set config_conv_interval = ''none'''
+       reason    = 'config_conv_interval must be ''none'' or at least one model step for convective MICM gas transport'
     elseif(nthreads > 1) then
        supported = .false.
        reason    = transport_thread_reason

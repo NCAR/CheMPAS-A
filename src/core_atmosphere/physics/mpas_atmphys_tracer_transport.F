@@ -384,23 +384,25 @@
  subroutine log_census_line(dminfo,time_s)
 !=================================================================================================================
 !plume census of the held convective operator's refresh (cu_gas_census), summed over ranks: columns stored,
-!columns of deep, shallow and mid-level convection, and detrainments closed by the scheme's adapter; maximum:
+!columns of deep, shallow and mid-level convection, detrainments closed by the scheme's adapter and ranks
+!without an active column (all transported gases use the same mask); maximum:
 !the refresh time [s] (-1 before the first refresh).
  type(dm_info),intent(in):: dminfo
  real(kind=RKIND),intent(in):: time_s
  integer:: counts(5)
- real(kind=RKIND):: s(5),x(1),rs(5),rx(1)
+ real(kind=RKIND):: s(6),x(1),rs(6),rx(1)
  character(len=2*StrKIND):: line
 
  call cu_gas_census(counts)
- s = real(counts,kind=RKIND)
+ s(1:5) = real(counts,kind=RKIND)
+ s(6) = merge(1._RKIND,0._RKIND,bud_cu(1)%active_columns == 0)
  x = (/cu_gas_refresh_time()/)
- call mpas_dmpar_sum_real_array(dminfo,5,s,rs)
+ call mpas_dmpar_sum_real_array(dminfo,size(s),s,rs)
  call mpas_dmpar_max_real_array(dminfo,1,x,rx)
 
  write(line,'(a)') '[transport] census CU t='//r2s(time_s)//' refresh='//r2s(rx(1))// &
        ' columns='//i2s(nint(rs(1)))//' deep='//i2s(nint(rs(2)))//' shallow='//i2s(nint(rs(3)))// &
-       ' midlevel='//i2s(nint(rs(4)))//' closed='//i2s(nint(rs(5)))
+       ' midlevel='//i2s(nint(rs(4)))//' closed='//i2s(nint(rs(5)))//' inactive_ranks='//i2s(nint(rs(6)))
  call mpas_log_write(trim(line))
 
  end subroutine log_census_line
