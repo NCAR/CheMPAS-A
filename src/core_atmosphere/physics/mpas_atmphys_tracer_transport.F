@@ -227,7 +227,7 @@
  real(kind=RKIND),dimension(:,:),allocatable:: q0,q1,q2
  real(kind=RKIND),dimension(nVertLevels):: m_d
  logical:: pbl_on,cu_on,pbl_any,cu_any
- integer:: iCell,k,n
+ integer:: iCell,k,n,pbl_substeps,cu_substeps
 
  do n = 1, nTransport
     call budget_reset(bud_pbl(n))
@@ -260,16 +260,16 @@
     enddo
 
     q1(:,:) = q0(:,:)
-    if(pbl_on) call pbl_gas_apply(iCell,dt,m_d,q1)
+    if(pbl_on) call pbl_gas_apply(iCell,dt,m_d,q1,pbl_substeps)
     q2(:,:) = q1(:,:)
-    if(cu_on ) call cu_gas_apply (iCell,dt,m_d,q2)
+    if(cu_on ) call cu_gas_apply (iCell,dt,m_d,q2,cu_substeps)
 
     r_pbl(:,:,iCell) = (q1(:,:)-q0(:,:))/dt
     r_cu (:,:,iCell) = (q2(:,:)-q1(:,:))/dt
 
     do n = 1, nTransport
-       if(pbl_on) call budget_accumulate(bud_pbl(n),areaCell(iCell),m_d,q0(n,:),q1(n,:),dt)
-       if(cu_on ) call budget_accumulate(bud_cu (n),areaCell(iCell),m_d,q1(n,:),q2(n,:),dt)
+       if(pbl_on) call budget_accumulate(bud_pbl(n),areaCell(iCell),m_d,q0(n,:),q1(n,:),dt,pbl_substeps)
+       if(cu_on ) call budget_accumulate(bud_cu (n),areaCell(iCell),m_d,q1(n,:),q2(n,:),dt,cu_substeps)
     enddo
  enddo
 
@@ -354,28 +354,29 @@
 !=================================================================================================================
  subroutine log_budget_line(process,n,b,dminfo,time_s)
 !=================================================================================================================
-!sums: masses, increment and active columns; maxima: residual, qmax, refresh time and dt (a rank without
-!active columns holds -1 and 0 for the last two); minimum: qmin. rel = increment/before.
+!sums: masses, increment and active columns; maxima: residual, qmax, refresh time, dt, absolute change
+!and substeps; minimum: qmin. rel = increment/before.
  character(len=*),intent(in):: process
  integer,intent(in):: n
  type(transport_budget_t),intent(in):: b
  type(dm_info),intent(in):: dminfo
  real(kind=RKIND),intent(in):: time_s
- real(kind=RKIND):: s(4),x(4),mn(1),rs(4),rx(4),rmn(1),rel
+ real(kind=RKIND):: s(4),x(6),mn(1),rs(4),rx(6),rmn(1),rel
  character(len=2*StrKIND):: line
 
  s  = (/b%mass_before,b%mass_after,b%increment,real(b%active_columns,kind=RKIND)/)
- x  = (/b%residual,b%qmax,b%refresh_time,b%dt_applied/)
+ x  = (/b%residual,b%qmax,b%refresh_time,b%dt_applied,b%max_dq,real(b%max_nsub,kind=RKIND)/)
  mn = (/b%qmin/)
  call mpas_dmpar_sum_real_array(dminfo,4,s,rs)
- call mpas_dmpar_max_real_array(dminfo,4,x,rx)
+ call mpas_dmpar_max_real_array(dminfo,size(x),x,rx)
  call mpas_dmpar_min_real_array(dminfo,1,mn,rmn)
  rel = rs(3)/max(abs(rs(1)),tiny(1._RKIND))
 
  write(line,'(a)') '[transport] budget '//process//' t='//r2s(time_s)//' gas='//i2s(n)// &
        ' scalar='//i2s(transport_to_scalar(n))//' before='//r2s(rs(1))//' after='//r2s(rs(2))// &
        ' increment='//r2s(rs(3))//' rel='//r2s(rel)//' residual='//r2s(rx(1))//' qmin='//r2s(rmn(1))// &
-       ' qmax='//r2s(rx(2))//' columns='//i2s(nint(rs(4)))//' refresh='//r2s(rx(3))//' dt='//r2s(rx(4))
+       ' qmax='//r2s(rx(2))//' columns='//i2s(nint(rs(4)))//' refresh='//r2s(rx(3))//' dt='//r2s(rx(4))// &
+       ' max_dq='//r2s(rx(5))//' max_nsub='//i2s(nint(rx(6)))
  call mpas_log_write(trim(line))
 
  end subroutine log_budget_line

@@ -462,18 +462,21 @@
  end function pbl_gas_active
 
 !=================================================================================================================
- subroutine pbl_gas_apply(iCell,dt,m_d,q)
+ subroutine pbl_gas_apply(iCell,dt,m_d,q,substeps)
 !=================================================================================================================
  integer,intent(in):: iCell
  real(kind=RKIND),intent(in):: dt                       ! model time step [s] (not YSU's 2*dt)
  real(kind=RKIND),intent(in),dimension(:):: m_d         ! dry layer mass [kg m-2]
  real(kind=RKIND),intent(inout),dimension(:,:):: q      ! (nTransport,nVertLevels), post-chemistry
+ integer,optional,intent(out):: substeps
  real(kind=RKIND),dimension(size(m_d)+1,0):: no_flux     ! no downdrafts
  real(kind=RKIND),dimension(size(m_d),0):: no_entrainment
  logical:: ok,plumes
  integer:: nsub
 
  call pbl_diffuse_column(dt,m_d,g_cache(:,iCell),q)
+ ! Diffusion takes one full step. Only the subsequent EDMF operator can subcycle.
+ if(present(substeps)) substeps = 1
  if(.not.allocated(mu_cache)) return
  plumes = any(mu_cache(:,:,iCell) > 0._RKIND)
  if(allocated(nd_cache)) plumes = plumes .or. any(nd_cache(:,:,iCell) > 0._RKIND)
@@ -484,6 +487,7 @@
  else
     call pbl_edmf_column(dt,m_d,mu_cache(:,:,iCell),eu_cache(:,:,iCell),no_flux,no_entrainment,q,nsub,ok)
  endif
+ if(present(substeps)) substeps = nsub
  if(.not.ok) call physics_error_fatal('[transport] PBL: MYNN mass-flux operator for MICM gases needs more '// &
                                       'than 1e4 substeps (non-finite or implausible plume mass flux)')
 

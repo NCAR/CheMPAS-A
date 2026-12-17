@@ -51,6 +51,8 @@
     real(kind=RKIND):: residual      = 0._RKIND   ! largest per-column relative mass residual
     real(kind=RKIND):: qmin          = huge(1._RKIND)
     real(kind=RKIND):: qmax          = -huge(1._RKIND)
+    real(kind=RKIND):: max_dq        = 0._RKIND   ! largest absolute layer change [kg/kg dry air]
+    integer:: max_nsub               = 0          ! largest substep count among active columns
     integer:: active_columns         = 0
     real(kind=RKIND):: refresh_time  = -1._RKIND  ! model time of the operator refresh [s]; -1 if unknown
     real(kind=RKIND):: dt_applied    = 0._RKIND   ! time step the tendency was built with [s]
@@ -147,12 +149,13 @@
  end subroutine budget_reset
 
 !=================================================================================================================
- pure subroutine budget_accumulate(b,area,m_d,q_before,q_after,dt)
+ pure subroutine budget_accumulate(b,area,m_d,q_before,q_after,dt,nsub)
 !=================================================================================================================
 !add one closed column (area [m2]) to the budget of one species and one process.
  type(transport_budget_t),intent(inout):: b
  real(kind=RKIND),intent(in):: area,dt
  real(kind=RKIND),intent(in):: m_d(:),q_before(:),q_after(:)
+ integer,intent(in):: nsub
  real(kind=RKIND):: mass_before,mass_after
 
  mass_before = area*column_species_mass(m_d,q_before)
@@ -164,6 +167,8 @@
  b%residual       = max(b%residual,relative_mass_residual(m_d,q_before,q_after))
  b%qmin           = min(b%qmin,minval(q_after))
  b%qmax           = max(b%qmax,maxval(q_after))
+ b%max_dq         = max(b%max_dq,maxval(abs(q_after-q_before)))
+ b%max_nsub       = max(b%max_nsub,nsub)
  b%active_columns = b%active_columns + 1
  b%dt_applied     = dt
 

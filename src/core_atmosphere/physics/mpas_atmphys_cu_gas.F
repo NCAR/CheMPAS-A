@@ -206,17 +206,19 @@
  end function cu_gas_active
 
 !=================================================================================================================
- subroutine cu_gas_apply(iCell,dt,m_d,q)
+ subroutine cu_gas_apply(iCell,dt,m_d,q,substeps)
 !=================================================================================================================
  integer,intent(in):: iCell
  real(kind=RKIND),intent(in):: dt                       ! model time step [s]
  real(kind=RKIND),intent(in),dimension(:):: m_d         ! dry layer mass [kg m-2]
  real(kind=RKIND),intent(inout),dimension(:,:):: q      ! (nTransport,nVertLevels), after PBL transport
+ integer,optional,intent(out):: substeps
  logical:: ok
  integer:: nsub
 
  call pbl_edmf_column(dt,m_d,mu_cache(:,:,iCell),eu_cache(:,:,iCell),nd_cache(:,:,iCell),ed_cache(:,:,iCell), &
                       q,nsub,ok)
+ if(present(substeps)) substeps = nsub
  if(.not.ok) call physics_error_fatal('[transport] CU: convective mass-flux operator for MICM gases needs more '// &
                                       'than 1e4 substeps (non-finite or implausible plume mass flux), or a dry '// &
                                       'layer mass m_d is not positive')
