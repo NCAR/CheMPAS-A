@@ -919,24 +919,17 @@ ifeq "$(shell echo $(MUSICA) | tr '[:upper:]' '[:lower:]')" "true"
 ifeq ($(shell pkg-config --exists musica-fortran && echo yes || echo no), no)
 $(error "musica-fortran package is not installed. Please install it to proceed.")
 endif
-	MUSICA_REQUIRED_VERSION = 0.16.5
-	MUSICA_REQUIRED_REVISION = 1403e3d22717bc87f3bf9d0aa591caf039c92bbc
-	MIEM_REQUIRED_REVISION = 9fdf14a189262eecb677862d877ab72b06c95e21
+	# This branch uses the MUSICA 0.19 MIEM emissions API. MUSICA 0.19 does not
+	# write the source and MIEM revisions to pkg-config, so the check uses the
+	# version and the musica_emissions module file.
+	MUSICA_REQUIRED_VERSION = 0.19
 	MUSICA_PKG_VERSION := $(shell pkg-config --modversion musica-fortran)
-	MUSICA_PKG_REVISION := $(shell pkg-config --variable=source_revision musica-fortran)
-	MIEM_PKG_REVISION := $(shell pkg-config --variable=miem_revision musica-fortran)
-	MIEM_PKG_ENABLED := $(shell pkg-config --variable=miem_enabled musica-fortran)
-ifneq ($(MUSICA_PKG_VERSION),$(MUSICA_REQUIRED_VERSION))
-$(error "musica-fortran $(MUSICA_PKG_VERSION) found; version $(MUSICA_REQUIRED_VERSION) is required.")
+	MUSICA_PKG_INCLUDEDIR := $(shell pkg-config --variable=includedir musica-fortran)
+ifneq ($(MUSICA_REQUIRED_VERSION),$(word 1,$(subst ., ,$(MUSICA_PKG_VERSION))).$(word 2,$(subst ., ,$(MUSICA_PKG_VERSION))))
+$(error "musica-fortran $(MUSICA_PKG_VERSION) found; version $(MUSICA_REQUIRED_VERSION).x is required.")
 endif
-ifneq ($(MUSICA_PKG_REVISION),$(MUSICA_REQUIRED_REVISION))
-$(error "MUSICA revision $(MUSICA_PKG_REVISION) found; $(MUSICA_REQUIRED_REVISION) is required.")
-endif
-ifneq ($(MIEM_PKG_REVISION),$(MIEM_REQUIRED_REVISION))
-$(error "MIEM revision $(MIEM_PKG_REVISION) found; $(MIEM_REQUIRED_REVISION) is required.")
-endif
-ifneq ($(MIEM_PKG_ENABLED),ON)
-$(error "The pinned MUSICA package must be built with MUSICA_ENABLE_MIEM=ON.")
+ifeq ($(wildcard $(MUSICA_PKG_INCLUDEDIR)/musica_emissions.mod),)
+$(error "musica_emissions.mod not found in $(MUSICA_PKG_INCLUDEDIR). Build MUSICA with MIEM (MUSICA_ENABLE_MIEM=ON or spack +miem).")
 endif
 	MUSICA_FCINCLUDES += $(shell pkg-config --cflags musica-fortran)
 	MUSICA_LIBS += $(shell pkg-config --libs musica-fortran)
@@ -944,9 +937,9 @@ endif
 	MUSICA_FFLAGS = -DMPAS_USE_MUSICA
 
 	FCINCLUDES += $(MUSICA_FCINCLUDES)
-	# Put the pinned package directory before broad PIO/NetCDF prefixes. Those
+	# Put the MUSICA package directory before broad PIO/NetCDF prefixes. Those
 	# prefixes may contain older same-named MUSICA archives that must not shadow
-	# the revision whose module files and pkg-config metadata passed preflight.
+	# the version whose module files and pkg-config metadata passed preflight.
 	LIBS := -L$(MUSICA_LIBDIR) $(LIBS) $(MUSICA_LIBS)
 	override CPPFLAGS += $(MUSICA_FFLAGS)
 endif

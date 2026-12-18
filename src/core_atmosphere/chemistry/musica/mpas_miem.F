@@ -9,24 +9,19 @@
 !
 !> \brief Owns the MUSICA MIEM emissions lifecycle for MPAS
 !> \details
-!>  Every MPI rank owns a selected-cell MIEM object ordered exactly like its
-!>  owned MPAS cells. The adapter validates immutable inventory grid metadata
-!>  against rank-local MPAS geometry after the first file read and before any
-!>  flux is returned for MICM mutation. Raw MUSICA pointers are never cached
-!>  outside the emissions object because MUSICA refreshes them after every run.
+!>  This version uses the MUSICA 0.19 emissions API. MUSICA 0.19 has no
+!>  selected-cell construction, so every MPI rank builds a MIEM object for all
+!>  global cells. Each rank then reads its owned cells by global cell ID.
+!>  MUSICA 0.19 does not give inventory grid metadata, so the adapter does
+!>  not compare the inventory grid with the MPAS mesh. MUSICA 0.19 does not
+!>  give sector or category diagnostics, so the adapter refuses them.
+!>  Raw MUSICA pointers are never cached outside the emissions object because
+!>  MUSICA refreshes them after every run.
 !-----------------------------------------------------------------------
 module mpas_miem
 
     use iso_fortran_env, only: int64, real64
-    use musica_emissions, only: mechanism_t, emissions_t, &
-        MUSICA_EMISSIONS_GRID_GEOMETRY_PLANAR, &
-        MUSICA_EMISSIONS_GRID_GEOMETRY_SPHERICAL, &
-        MUSICA_EMISSIONS_GRID_FIELD_AREA_CELL, &
-        MUSICA_EMISSIONS_GRID_FIELD_LAT_CELL, &
-        MUSICA_EMISSIONS_GRID_FIELD_LON_CELL, &
-        MUSICA_EMISSIONS_GRID_FIELD_X_CELL, &
-        MUSICA_EMISSIONS_GRID_FIELD_Y_CELL, &
-        MUSICA_EMISSIONS_GRID_FIELD_Z_CELL
+    use musica_emissions, only: mechanism_t, emissions_t
     use musica_util, only: error_t
 
     implicit none
@@ -39,10 +34,7 @@ module mpas_miem
     type(emissions_t), pointer, save :: emissions => null()
 
     logical, save :: enabled = .false.
-    logical, save :: grid_metadata_validated = .false.
     logical, save :: diagnostic_layered_output = .false.
-    logical, save :: expected_on_a_sphere = .false.
-    logical, save :: expected_is_periodic = .false.
     integer, save :: global_ncells = 0
     integer, save :: local_ncells = 0
     integer, save :: n_vert_levels = 0
@@ -52,7 +44,6 @@ module mpas_miem
     integer(int64), save :: layer_cell_stride = 0_int64
     integer(int64), save :: layer_level_stride = 0_int64
     integer(int64), save :: layer_species_stride = 0_int64
-    real(real64), save :: expected_sphere_radius = 0.0_real64
     real(real64), save :: first_run_seconds = -1.0_real64
     real(real64), save :: warm_run_seconds = 0.0_real64
     integer, save :: warm_run_calls = 0
@@ -64,12 +55,6 @@ module mpas_miem
     character(len=MIEM_NAME_LEN), allocatable, save :: diagnostic_sector_names(:)
     character(len=MIEM_NAME_LEN), allocatable, save :: diagnostic_sector_labels(:)
     real(real64), allocatable, save :: local_cumulative_mass_kg(:)
-    real(real64), allocatable, save :: expected_area_cell(:)
-    real(real64), allocatable, save :: expected_lat_cell(:)
-    real(real64), allocatable, save :: expected_lon_cell(:)
-    real(real64), allocatable, save :: expected_x_cell(:)
-    real(real64), allocatable, save :: expected_y_cell(:)
-    real(real64), allocatable, save :: expected_z_cell(:)
 
     public :: miem_init, miem_get_species, miem_run
     public :: miem_prepare_diagnostic_selection, miem_get_diagnostic_selection
@@ -480,65 +465,6 @@ contains
 
 
     !-------------------------------------------------------------------
-    !  routine validate_returned_diagnostics
-    !-------------------------------------------------------------------
-    subroutine validate_returned_diagnostics(sectors, categories, layered_diagnostics, &
-                                             error_code, error_message)
-
-        character(len=*), intent(in) :: sectors(:)
-        integer, intent(in) :: categories(:)
-        logical, intent(in) :: layered_diagnostics
-        integer, intent(out) :: error_code
-        character(len=:), allocatable, intent(out) :: error_message
-
-        integer :: i
-
-        error_code = 0
-        error_message = ''
-        if (.not. associated(emissions%sector_ordering) .or. &
-            emissions%sector_ordering%size() /= size(sectors)) then
-            call set_error('MUSICA returned an inconsistent diagnostic sector count', &
-                           error_code, error_message)
-            return
-        end if
-        do i = 1, size(sectors)
-            if (trim(emissions%sector_ordering%name(i)) /= trim(sectors(i))) then
-                call set_error('MUSICA changed diagnostic sector ordering at position ' // &
-                               integer_string(i), error_code, error_message)
-                return
-            end if
-        end do
-        if (size(categories) == 0) then
-            if (associated(emissions%category_ids)) then
-                if (size(emissions%category_ids) /= 0) then
-                    call set_error('MUSICA returned unexpected diagnostic categories', &
-                                   error_code, error_message)
-                    return
-                end if
-            end if
-        else
-            if (.not. associated(emissions%category_ids) .or. &
-                size(emissions%category_ids) /= size(categories)) then
-                call set_error('MUSICA returned an inconsistent diagnostic category count', &
-                               error_code, error_message)
-                return
-            end if
-            do i = 1, size(categories)
-                if (emissions%category_ids(i) /= categories(i)) then
-                    call set_error('MUSICA changed diagnostic category ordering at position ' // &
-                                   integer_string(i), error_code, error_message)
-                    return
-                end if
-            end do
-        end if
-        if (emissions%layered_diagnostics .neqv. layered_diagnostics) then
-            call set_error('MUSICA changed the layered-diagnostics selection', &
-                           error_code, error_message)
-        end if
-
-    end subroutine validate_returned_diagnostics
-
-    !-------------------------------------------------------------------
     !  routine miem_init
     !
     !> \brief Construct rank-local MIEM state in owned MPAS cell order
@@ -550,6 +476,7 @@ contains
                          diagnostic_categories, layered_diagnostics, max_diagnostic_fields)
 
         use mpas_log, only: mpas_log_write
+        use mpas_derived_types, only: MPAS_LOG_WARN
         use mpas_kind_types, only: RKIND
 
         character(len=*), intent(in) :: config_path
@@ -635,6 +562,12 @@ contains
                                             number_of_vertical_levels, 0, layered_diagnostics, &
                                             max_diagnostic_fields, error_code, error_message)
             if (error_code /= 0) return
+            if (size(diagnostic_sectors) + size(diagnostic_categories) > 0) then
+                call set_error('MUSICA 0.19 does not support sector or category diagnostics; ' // &
+                               'clear config_miem_diagnostic_sectors and ' // &
+                               'config_miem_diagnostic_categories', error_code, error_message)
+                return
+            end if
         end if
 
         mechanism => mechanism_t(trim(config_path), error)
@@ -650,17 +583,8 @@ contains
             return
         end if
 
-        if (present(diagnostic_sectors)) then
-            emissions => emissions_t(mechanism, number_of_global_cells, &
-                                     number_of_vertical_levels, selected_global_cell_ids, error, &
-                                     diagnostic_sectors=diagnostic_sectors, &
-                                     diagnostic_categories=diagnostic_categories, &
-                                     layered_diagnostics=layered_diagnostics, &
-                                     max_diagnostic_fields=max_diagnostic_fields)
-        else
-            emissions => emissions_t(mechanism, number_of_global_cells, &
-                                     number_of_vertical_levels, selected_global_cell_ids, error)
-        end if
+        emissions => emissions_t(mechanism, number_of_global_cells, &
+                                 number_of_vertical_levels, error)
         if (.not. error%is_success()) then
             call set_musica_error('could not construct emissions object', error, &
                                   error_code, error_message)
@@ -679,36 +603,6 @@ contains
             return
         end if
 
-        if (emissions%global_number_of_cells /= number_of_global_cells .or. &
-            emissions%number_of_cells /= size(selected_global_cell_ids) .or. &
-            emissions%number_of_vertical_levels /= number_of_vertical_levels) then
-            call set_error('MUSICA returned inconsistent selected-grid dimensions', &
-                           error_code, error_message)
-            call miem_release()
-            return
-        end if
-        if (.not. associated(emissions%selected_global_cell_ids)) then
-            call set_error('MUSICA returned no selected global cell IDs', &
-                           error_code, error_message)
-            call miem_release()
-            return
-        end if
-        if (size(emissions%selected_global_cell_ids) /= size(selected_global_cell_ids)) then
-            call set_error('MUSICA returned an inconsistent selected-cell ID count', &
-                           error_code, error_message)
-            call miem_release()
-            return
-        end if
-        do i = 1, size(selected_global_cell_ids)
-            if (int(emissions%selected_global_cell_ids(i), int64) /= &
-                int(selected_global_cell_ids(i), int64)) then
-                call set_error('MUSICA changed selected-cell ordering at local cell ' // &
-                               integer_string(i), error_code, error_message)
-                call miem_release()
-                return
-            end if
-        end do
-
         n_species = emissions%number_of_species
         if (n_species < 1 .or. emissions%species_ordering%size() /= n_species) then
             call set_error('emissions species ordering is empty or inconsistent', &
@@ -722,12 +616,6 @@ contains
                                             number_of_vertical_levels, n_species, &
                                             layered_diagnostics, max_diagnostic_fields, &
                                             error_code, error_message)
-            if (error_code /= 0) then
-                call miem_release()
-                return
-            end if
-            call validate_returned_diagnostics(diagnostic_sectors, diagnostic_categories, &
-                                               layered_diagnostics, error_code, error_message)
             if (error_code /= 0) then
                 call miem_release()
                 return
@@ -753,9 +641,9 @@ contains
 
         cell_stride = int(emissions%cell_stride, int64)
         species_stride = int(emissions%species_stride, int64)
-        layer_cell_stride = int(emissions%layer_cell_stride, int64)
-        layer_level_stride = int(emissions%layer_level_stride, int64)
-        layer_species_stride = int(emissions%layer_species_stride, int64)
+        layer_cell_stride = int(emissions%flux_3d_cell_stride, int64)
+        layer_level_stride = int(emissions%flux_3d_level_stride, int64)
+        layer_species_stride = int(emissions%flux_3d_species_stride, int64)
         if (cell_stride < 1_int64 .or. species_stride < 1_int64 .or. &
             layer_cell_stride < 1_int64 .or. layer_level_stride < 1_int64 .or. &
             layer_species_stride < 1_int64) then
@@ -815,24 +703,16 @@ contains
         global_ncells = number_of_global_cells
         local_ncells = size(selected_global_cell_ids)
         n_vert_levels = number_of_vertical_levels
-        expected_on_a_sphere = on_a_sphere
-        expected_is_periodic = is_periodic
-        expected_sphere_radius = real(sphere_radius, real64)
-        allocate(expected_global_ids(local_ncells), expected_area_cell(local_ncells))
-        allocate(expected_lat_cell(local_ncells), expected_lon_cell(local_ncells))
-        allocate(expected_x_cell(local_ncells), expected_y_cell(local_ncells))
-        allocate(expected_z_cell(local_ncells))
+        allocate(expected_global_ids(local_ncells))
         expected_global_ids = selected_global_cell_ids
-        expected_area_cell = real(area_cell(1:local_ncells), real64)
-        expected_lat_cell = real(lat_cell(1:local_ncells), real64)
-        expected_lon_cell = real(lon_cell(1:local_ncells), real64)
-        expected_x_cell = real(x_cell(1:local_ncells), real64)
-        expected_y_cell = real(y_cell(1:local_ncells), real64)
-        expected_z_cell = real(z_cell(1:local_ncells), real64)
         enabled = .true.
 
-        call mpas_log_write('[MIEM] Initialized selected-cell emissions object: $i of $i cells, $i levels, $i species.', &
+        call mpas_log_write('[MIEM] Initialized global-grid emissions object (MUSICA 0.19): ' // &
+                            '$i owned of $i cells, $i levels, $i species.', &
                             intArgs=[local_ncells, global_ncells, n_vert_levels, n_species])
+        call mpas_log_write('[MIEM] MUSICA 0.19 gives no inventory grid metadata; ' // &
+                            'the inventory grid is not compared with the MPAS mesh.', &
+                            messageType=MPAS_LOG_WARN)
         do i = 1, n_species
             call mpas_log_write('[MIEM] Emissions species: ' // trim(species_names(i)))
         end do
@@ -1038,22 +918,16 @@ contains
                            error_code, error_message)
             return
         end if
-        if (.not. associated(emissions%layer_flux)) then
+        if (.not. associated(emissions%flux_3d)) then
             call set_error('MUSICA returned no layer-flux buffer after run', &
                            error_code, error_message)
             return
         end if
 
-        if (.not. grid_metadata_validated) then
-            call validate_grid_metadata(error_code, error_message)
-            if (error_code /= 0) return
-            grid_metadata_validated = .true.
-        end if
-
         do s = 1, n_species
             do i = 1, local_ncells
                 buffer_index = 1_int64 &
-                    + int(i - 1, int64) * cell_stride &
+                    + int(expected_global_ids(i) - 1, int64) * cell_stride &
                     + int(species_storage_indices(s) - 1, int64) * species_stride
                 if (buffer_index < 1_int64 .or. &
                     buffer_index > int(size(emissions%surface_flux), int64)) then
@@ -1072,16 +946,16 @@ contains
 
                 do k = 1, n_vert_levels
                     layer_buffer_index = 1_int64 &
-                        + int(i - 1, int64) * layer_cell_stride &
+                        + int(expected_global_ids(i) - 1, int64) * layer_cell_stride &
                         + int(k - 1, int64) * layer_level_stride &
                         + int(species_storage_indices(s) - 1, int64) * layer_species_stride
                     if (layer_buffer_index < 1_int64 .or. &
-                        layer_buffer_index > int(size(emissions%layer_flux), int64)) then
+                        layer_buffer_index > int(size(emissions%flux_3d), int64)) then
                         call set_error('layer-flux buffer index is out of bounds for species ' // &
                                        trim(species_names(s)), error_code, error_message)
                         return
                     end if
-                    local_layer_flux(s, k, i) = emissions%layer_flux(layer_buffer_index)
+                    local_layer_flux(s, k, i) = emissions%flux_3d(layer_buffer_index)
                     if (.not. ieee_is_finite(local_layer_flux(s, k, i)) .or. &
                         (local_layer_flux(s, k, i) < 0.0_real64 .and. &
                          .not. allows_net_flux(s))) then
@@ -1123,8 +997,6 @@ contains
         integer, intent(out) :: error_code
         character(len=:), allocatable, intent(out) :: error_message
 
-        integer :: group
-
         error_code = 0
         error_message = ''
         if (.not. enabled) then
@@ -1142,439 +1014,24 @@ contains
             call set_error('diagnostic selection state is unavailable', error_code, error_message)
             return
         end if
-        if (.not. allocated(emissions%sector_flux) .or. &
-            size(emissions%sector_flux) /= size(diagnostic_sector_names) .or. &
-            .not. allocated(emissions%category_flux) .or. &
-            size(emissions%category_flux) /= size(diagnostic_category_ids)) then
-            call set_error('MUSICA diagnostic column-buffer counts changed after construction', &
+        if (size(diagnostic_sector_names) + size(diagnostic_category_ids) > 0) then
+            call set_error('MUSICA 0.19 does not support sector or category diagnostics', &
                            error_code, error_message)
             return
         end if
 
-        allocate(sector_flux(n_species, size(diagnostic_sector_names), local_ncells))
-        allocate(category_flux(n_species, size(diagnostic_category_ids), local_ncells))
-        sector_flux = 0.0_real64
-        category_flux = 0.0_real64
-
+        ! MUSICA 0.19 has no group buffers. Return empty group dimensions in
+        ! the same shapes that the caller expects.
+        allocate(sector_flux(n_species, 0, local_ncells))
+        allocate(category_flux(n_species, 0, local_ncells))
         if (diagnostic_layered_output) then
-            if (.not. allocated(emissions%sector_layer_flux) .or. &
-                size(emissions%sector_layer_flux) /= size(diagnostic_sector_names) .or. &
-                .not. allocated(emissions%category_layer_flux) .or. &
-                size(emissions%category_layer_flux) /= size(diagnostic_category_ids)) then
-                call set_error('MUSICA diagnostic layer-buffer counts changed after construction', &
-                               error_code, error_message)
-                return
-            end if
-            allocate(sector_layer_flux(n_species, n_vert_levels, &
-                                       size(diagnostic_sector_names), local_ncells))
-            allocate(category_layer_flux(n_species, n_vert_levels, &
-                                         size(diagnostic_category_ids), local_ncells))
-            sector_layer_flux = 0.0_real64
-            category_layer_flux = 0.0_real64
+            allocate(sector_layer_flux(n_species, n_vert_levels, 0, local_ncells))
+            allocate(category_layer_flux(n_species, n_vert_levels, 0, local_ncells))
         else
             allocate(sector_layer_flux(0, 0, 0, 0), category_layer_flux(0, 0, 0, 0))
         end if
 
-        do group = 1, size(diagnostic_sector_names)
-            call copy_column_diagnostic_buffer('sector ' // trim(diagnostic_sector_names(group)), &
-                                               emissions%sector_flux(group)%values, &
-                                               sector_flux(:, group, :), error_code, error_message)
-            if (error_code /= 0) return
-            if (diagnostic_layered_output) then
-                call copy_layer_diagnostic_buffer('sector ' // trim(diagnostic_sector_names(group)), &
-                                                  emissions%sector_layer_flux(group)%values, &
-                                                  sector_flux(:, group, :), &
-                                                  sector_layer_flux(:, :, group, :), &
-                                                  error_code, error_message)
-                if (error_code /= 0) return
-            end if
-        end do
-        do group = 1, size(diagnostic_category_ids)
-            call copy_column_diagnostic_buffer('category ' // &
-                                               integer_string(diagnostic_category_ids(group)), &
-                                               emissions%category_flux(group)%values, &
-                                               category_flux(:, group, :), error_code, error_message)
-            if (error_code /= 0) return
-            if (diagnostic_layered_output) then
-                call copy_layer_diagnostic_buffer('category ' // &
-                                                  integer_string(diagnostic_category_ids(group)), &
-                                                  emissions%category_layer_flux(group)%values, &
-                                                  category_flux(:, group, :), &
-                                                  category_layer_flux(:, :, group, :), &
-                                                  error_code, error_message)
-                if (error_code /= 0) return
-            end if
-        end do
-
     end subroutine miem_get_diagnostic_fluxes
-
-
-    !-------------------------------------------------------------------
-    !  routine copy_column_diagnostic_buffer
-    !-------------------------------------------------------------------
-    subroutine copy_column_diagnostic_buffer(group_name, buffer, output, &
-                                             error_code, error_message)
-
-        use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
-
-        character(len=*), intent(in) :: group_name
-        real(real64), pointer, intent(in) :: buffer(:)
-        real(real64), intent(out) :: output(:,:)
-        integer, intent(out) :: error_code
-        character(len=:), allocatable, intent(out) :: error_message
-
-        integer(int64) :: buffer_index
-        integer :: cell, species
-
-        error_code = 0
-        error_message = ''
-        if (.not. associated(buffer)) then
-            call set_error('MUSICA returned no column buffer for diagnostic ' // &
-                           trim(group_name), error_code, error_message)
-            return
-        end if
-        if (size(output, 1) /= n_species .or. size(output, 2) /= local_ncells) then
-            call set_error('internal column diagnostic output has inconsistent dimensions', &
-                           error_code, error_message)
-            return
-        end if
-        do species = 1, n_species
-            do cell = 1, local_ncells
-                buffer_index = 1_int64 &
-                    + int(cell - 1, int64) * cell_stride &
-                    + int(species_storage_indices(species) - 1, int64) * species_stride
-                if (buffer_index < 1_int64 .or. buffer_index > int(size(buffer), int64)) then
-                    call set_error('column buffer index is out of bounds for diagnostic ' // &
-                                   trim(group_name), error_code, error_message)
-                    return
-                end if
-                output(species, cell) = buffer(buffer_index)
-                if (.not. ieee_is_finite(output(species, cell)) .or. &
-                    (output(species, cell) < 0.0_real64 .and. &
-                     .not. allows_net_flux(species))) then
-                    call set_error('invalid column flux for diagnostic ' // trim(group_name) // &
-                                   ', species ' // trim(species_names(species)) // &
-                                   ', global cell ' // integer_string(expected_global_ids(cell)), &
-                                   error_code, error_message)
-                    return
-                end if
-            end do
-        end do
-
-    end subroutine copy_column_diagnostic_buffer
-
-
-    !-------------------------------------------------------------------
-    !  routine copy_layer_diagnostic_buffer
-    !-------------------------------------------------------------------
-    subroutine copy_layer_diagnostic_buffer(group_name, buffer, column_flux, output, &
-                                            error_code, error_message)
-
-        use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
-
-        character(len=*), intent(in) :: group_name
-        real(real64), pointer, intent(in) :: buffer(:)
-        real(real64), intent(in) :: column_flux(:,:)
-        real(real64), intent(out) :: output(:,:,:)
-        integer, intent(out) :: error_code
-        character(len=:), allocatable, intent(out) :: error_message
-
-        integer(int64) :: buffer_index
-        real(real64) :: closure_scale
-        integer :: cell, level, species
-
-        error_code = 0
-        error_message = ''
-        if (.not. associated(buffer)) then
-            call set_error('MUSICA returned no layer buffer for diagnostic ' // trim(group_name), &
-                           error_code, error_message)
-            return
-        end if
-        if (size(output, 1) /= n_species .or. size(output, 2) /= n_vert_levels .or. &
-            size(output, 3) /= local_ncells) then
-            call set_error('internal layer diagnostic output has inconsistent dimensions', &
-                           error_code, error_message)
-            return
-        end if
-        do species = 1, n_species
-            do cell = 1, local_ncells
-                do level = 1, n_vert_levels
-                    buffer_index = 1_int64 &
-                        + int(cell - 1, int64) * layer_cell_stride &
-                        + int(level - 1, int64) * layer_level_stride &
-                        + int(species_storage_indices(species) - 1, int64) * layer_species_stride
-                    if (buffer_index < 1_int64 .or. buffer_index > int(size(buffer), int64)) then
-                        call set_error('layer buffer index is out of bounds for diagnostic ' // &
-                                       trim(group_name), error_code, error_message)
-                        return
-                    end if
-                    output(species, level, cell) = buffer(buffer_index)
-                    if (.not. ieee_is_finite(output(species, level, cell)) .or. &
-                        (output(species, level, cell) < 0.0_real64 .and. &
-                         .not. allows_net_flux(species))) then
-                        call set_error('invalid layer flux for diagnostic ' // trim(group_name) // &
-                                       ', species ' // trim(species_names(species)) // &
-                                       ', global cell ' // integer_string(expected_global_ids(cell)), &
-                                       error_code, error_message)
-                        return
-                    end if
-                end do
-                closure_scale = max(abs(column_flux(species, cell)), tiny(1.0_real64))
-                if (abs(sum(output(species, :, cell)) - column_flux(species, cell)) > &
-                    64.0_real64 * epsilon(1.0_real64) * closure_scale) then
-                    call set_error('layer flux does not close for diagnostic ' // trim(group_name) // &
-                                   ', species ' // trim(species_names(species)) // &
-                                   ', global cell ' // integer_string(expected_global_ids(cell)), &
-                                   error_code, error_message)
-                    return
-                end if
-            end do
-        end do
-
-    end subroutine copy_layer_diagnostic_buffer
-
-
-    !-------------------------------------------------------------------
-    !  routine validate_grid_metadata
-    !
-    !> \brief Compare selected inventory identity with rank-local MPAS mesh
-    !-------------------------------------------------------------------
-    subroutine validate_grid_metadata(error_code, error_message)
-
-        use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
-        use mpas_log, only: mpas_log_write
-
-        integer, intent(out) :: error_code
-        character(len=:), allocatable, intent(out) :: error_message
-
-        character(len=3) :: expected_on_sphere, expected_periodic
-        integer :: i, expected_geometry
-
-        error_code = 0
-        error_message = ''
-
-        if (.not. associated(emissions)) then
-            call set_error('grid metadata validation has no emissions object', &
-                           error_code, error_message)
-            return
-        end if
-        if (.not. emissions%grid_metadata%available .or. &
-            .not. emissions%grid_metadata%exact_grid) then
-            call set_error('selected inventory does not expose exact-grid metadata', &
-                           error_code, error_message)
-            return
-        end if
-        if (emissions%grid_metadata%global_number_of_cells /= global_ncells) then
-            call set_error('inventory global cell count differs from the MPAS mesh', &
-                           error_code, error_message)
-            return
-        end if
-
-        if (expected_on_a_sphere) then
-            expected_geometry = MUSICA_EMISSIONS_GRID_GEOMETRY_SPHERICAL
-            expected_on_sphere = 'YES'
-        else
-            expected_geometry = MUSICA_EMISSIONS_GRID_GEOMETRY_PLANAR
-            expected_on_sphere = 'NO '
-        end if
-        if (expected_is_periodic) then
-            expected_periodic = 'YES'
-        else
-            expected_periodic = 'NO '
-        end if
-
-        if (emissions%grid_metadata%geometry /= expected_geometry) then
-            call set_error('inventory geometry class differs from the MPAS mesh', &
-                           error_code, error_message)
-            return
-        end if
-        if (.not. allocated(emissions%grid_metadata%on_a_sphere) .or. &
-            trim(emissions%grid_metadata%on_a_sphere) /= trim(expected_on_sphere)) then
-            call set_error('inventory on_a_sphere metadata differs from the MPAS mesh', &
-                           error_code, error_message)
-            return
-        end if
-        if (.not. allocated(emissions%grid_metadata%is_periodic) .or. &
-            trim(emissions%grid_metadata%is_periodic) /= trim(expected_periodic)) then
-            call set_error('inventory is_periodic metadata differs from the MPAS mesh', &
-                           error_code, error_message)
-            return
-        end if
-        if (emissions%grid_metadata%has_sphere_radius) then
-            if (.not. ieee_is_finite(emissions%grid_metadata%sphere_radius) .or. &
-                .not. scalar_values_match(emissions%grid_metadata%sphere_radius, &
-                                          expected_sphere_radius)) then
-                call set_error('inventory sphere_radius differs from the MPAS mesh', &
-                               error_code, error_message)
-                return
-            end if
-        end if
-        if (.not. allocated(emissions%grid_metadata%fingerprint_algorithm) .or. &
-            trim(emissions%grid_metadata%fingerprint_algorithm) /= &
-            'chempas-mesh-sha256-v1') then
-            call set_error('inventory mesh fingerprint algorithm is not chempas-mesh-sha256-v1', &
-                           error_code, error_message)
-            return
-        end if
-        if (.not. allocated(emissions%grid_metadata%fingerprint) .or. &
-            len_trim(emissions%grid_metadata%fingerprint) /= 64) then
-            call set_error('inventory mesh fingerprint digest is missing or malformed', &
-                           error_code, error_message)
-            return
-        end if
-        if (.not. allocated(emissions%grid_metadata%field_manifest) .or. &
-            len_trim(emissions%grid_metadata%field_manifest) < 1) then
-            call set_error('inventory mesh field manifest is missing', &
-                           error_code, error_message)
-            return
-        end if
-        if (.not. allocated(emissions%grid_metadata%index_to_cell_id_units) .or. &
-            trim(emissions%grid_metadata%index_to_cell_id_units) /= '-') then
-            call set_error('inventory indexToCellID units must be -', &
-                           error_code, error_message)
-            return
-        end if
-        if (.not. associated(emissions%grid_metadata%index_to_cell_id) .or. &
-            size(emissions%grid_metadata%index_to_cell_id) /= local_ncells) then
-            call set_error('inventory selected indexToCellID metadata has the wrong size', &
-                           error_code, error_message)
-            return
-        end if
-        do i = 1, local_ncells
-            if (int(emissions%grid_metadata%index_to_cell_id(i), int64) /= &
-                int(expected_global_ids(i), int64)) then
-                call set_error('inventory selected indexToCellID differs at local cell ' // &
-                               integer_string(i), error_code, error_message)
-                return
-            end if
-        end do
-
-        call compare_grid_field('areaCell', MUSICA_EMISSIONS_GRID_FIELD_AREA_CELL, &
-                                emissions%grid_metadata%area_cell, &
-                                emissions%grid_metadata%area_cell_units, &
-                                expected_area_cell, 'm^2', .true., error_code, error_message)
-        if (error_code /= 0) return
-        call compare_grid_field('latCell', MUSICA_EMISSIONS_GRID_FIELD_LAT_CELL, &
-                                emissions%grid_metadata%lat_cell, &
-                                emissions%grid_metadata%lat_cell_units, &
-                                expected_lat_cell, 'rad', expected_on_a_sphere, &
-                                error_code, error_message)
-        if (error_code /= 0) return
-        call compare_grid_field('lonCell', MUSICA_EMISSIONS_GRID_FIELD_LON_CELL, &
-                                emissions%grid_metadata%lon_cell, &
-                                emissions%grid_metadata%lon_cell_units, &
-                                expected_lon_cell, 'rad', expected_on_a_sphere, &
-                                error_code, error_message)
-        if (error_code /= 0) return
-        call compare_grid_field('xCell', MUSICA_EMISSIONS_GRID_FIELD_X_CELL, &
-                                emissions%grid_metadata%x_cell, &
-                                emissions%grid_metadata%x_cell_units, &
-                                expected_x_cell, 'm', .not. expected_on_a_sphere, &
-                                error_code, error_message)
-        if (error_code /= 0) return
-        call compare_grid_field('yCell', MUSICA_EMISSIONS_GRID_FIELD_Y_CELL, &
-                                emissions%grid_metadata%y_cell, &
-                                emissions%grid_metadata%y_cell_units, &
-                                expected_y_cell, 'm', .not. expected_on_a_sphere, &
-                                error_code, error_message)
-        if (error_code /= 0) return
-        call compare_grid_field('zCell', MUSICA_EMISSIONS_GRID_FIELD_Z_CELL, &
-                                emissions%grid_metadata%z_cell, &
-                                emissions%grid_metadata%z_cell_units, &
-                                expected_z_cell, 'm', .not. expected_on_a_sphere, &
-                                error_code, error_message)
-        if (error_code /= 0) return
-
-        call mpas_log_write('[MIEM] Validated selected exact-grid metadata: ' // &
-                            trim(emissions%grid_metadata%fingerprint))
-
-    end subroutine validate_grid_metadata
-
-
-    !-------------------------------------------------------------------
-    !  routine compare_grid_field
-    !-------------------------------------------------------------------
-    subroutine compare_grid_field(name, field, observed, observed_units, expected, &
-                                  expected_units, required, error_code, error_message)
-
-        character(len=*), intent(in) :: name, expected_units
-        integer, intent(in) :: field
-        real(real64), pointer, intent(in) :: observed(:)
-        character(len=:), allocatable, intent(in) :: observed_units
-        real(real64), intent(in) :: expected(:)
-        logical, intent(in) :: required
-        integer, intent(out) :: error_code
-        character(len=:), allocatable, intent(out) :: error_message
-
-        logical :: present_in_inventory
-
-        error_code = 0
-        error_message = ''
-        present_in_inventory = btest(emissions%grid_metadata%field_mask, field)
-        if (.not. present_in_inventory) then
-            if (required) then
-                call set_error('inventory exact-grid metadata is missing required ' // trim(name), &
-                               error_code, error_message)
-            end if
-            return
-        end if
-        if (.not. associated(observed) .or. size(observed) /= local_ncells) then
-            call set_error('inventory ' // trim(name) // ' metadata has the wrong size', &
-                           error_code, error_message)
-            return
-        end if
-        if (.not. allocated(observed_units) .or. trim(observed_units) /= trim(expected_units)) then
-            call set_error('inventory ' // trim(name) // ' units differ from the MPAS contract', &
-                           error_code, error_message)
-            return
-        end if
-        if (.not. array_values_match(observed, expected)) then
-            call set_error('inventory ' // trim(name) // ' differs from the MPAS mesh', &
-                           error_code, error_message)
-        end if
-
-    end subroutine compare_grid_field
-
-
-    !-------------------------------------------------------------------
-    !  function scalar_values_match
-    !-------------------------------------------------------------------
-    logical function scalar_values_match(left, right)
-
-        use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
-
-        real(real64), intent(in) :: left, right
-        real(real64) :: scale
-
-        if (.not. ieee_is_finite(left) .or. .not. ieee_is_finite(right)) then
-            scalar_values_match = .false.
-            return
-        end if
-        scale = max(1.0_real64, abs(left), abs(right))
-        scalar_values_match = abs(left - right) <= &
-                              64.0_real64 * epsilon(1.0_real64) * scale
-
-    end function scalar_values_match
-
-
-    !-------------------------------------------------------------------
-    !  function array_values_match
-    !-------------------------------------------------------------------
-    logical function array_values_match(left, right)
-
-        real(real64), intent(in) :: left(:), right(:)
-        integer :: i
-
-        array_values_match = size(left) == size(right)
-        if (.not. array_values_match) return
-        do i = 1, size(left)
-            if (.not. scalar_values_match(left(i), right(i))) then
-                array_values_match = .false.
-                return
-            end if
-        end do
-
-    end function array_values_match
 
 
     !-------------------------------------------------------------------
@@ -1726,17 +1183,7 @@ contains
         if (allocated(species_storage_indices)) deallocate(species_storage_indices)
         if (allocated(local_cumulative_mass_kg)) deallocate(local_cumulative_mass_kg)
         if (allocated(expected_global_ids)) deallocate(expected_global_ids)
-        if (allocated(expected_area_cell)) deallocate(expected_area_cell)
-        if (allocated(expected_lat_cell)) deallocate(expected_lat_cell)
-        if (allocated(expected_lon_cell)) deallocate(expected_lon_cell)
-        if (allocated(expected_x_cell)) deallocate(expected_x_cell)
-        if (allocated(expected_y_cell)) deallocate(expected_y_cell)
-        if (allocated(expected_z_cell)) deallocate(expected_z_cell)
-        grid_metadata_validated = .false.
         diagnostic_layered_output = .false.
-        expected_on_a_sphere = .false.
-        expected_is_periodic = .false.
-        expected_sphere_radius = 0.0_real64
         first_run_seconds = -1.0_real64
         warm_run_seconds = 0.0_real64
         warm_run_calls = 0
