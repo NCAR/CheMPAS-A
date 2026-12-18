@@ -13,8 +13,9 @@
  use mpas_log,only: mpas_log_write
  use mpas_atmphys_tracer_column,only: transport_budget_t,budget_reset,budget_accumulate,column_dry_mass
  use mpas_atmphys_pbl_gas,only: pbl_gas_init,pbl_gas_enabled,pbl_gas_active,pbl_gas_apply,pbl_gas_finalize, &
-                                pbl_gas_begin_step,pbl_gas_refresh_time
- use mpas_atmphys_cu_gas ,only: cu_gas_init ,cu_gas_enabled ,cu_gas_active ,cu_gas_apply ,cu_gas_finalize
+                                pbl_gas_begin_step,pbl_gas_refresh_time,pbl_gas_mynn_census,pbl_gas_mynn_updrafts
+ use mpas_atmphys_cu_gas ,only: cu_gas_init ,cu_gas_enabled ,cu_gas_active ,cu_gas_apply ,cu_gas_finalize, &
+                                cu_gas_begin_step,cu_gas_refresh_time,cu_gas_census
 
  implicit none
  private
@@ -226,7 +227,7 @@
  real(kind=RKIND),dimension(:,:),allocatable:: q0,q1,q2
  real(kind=RKIND),dimension(nVertLevels):: m_d
  logical:: pbl_on,cu_on,pbl_any,cu_any
- integer:: iCell,k,n
+ integer:: iCell,k,n,pbl_substeps,cu_substeps
 
  do n = 1, nTransport
     call budget_reset(bud_pbl(n))
@@ -239,8 +240,9 @@
 
  pbl_any = pbl_gas_enabled()
  cu_any  = cu_gas_enabled()
-!the held PBL operator must be current for this step (it stops the model otherwise):
+!the held PBL and convective operators must be current for this step (each stops the model otherwise):
  if(pbl_any) call pbl_gas_begin_step(dt)
+ if(cu_any ) call cu_gas_begin_step (dt)
  allocate(q0(nTransport,nVertLevels),q1(nTransport,nVertLevels),q2(nTransport,nVertLevels))
 
  do iCell = 1, nCellsSolve
@@ -258,16 +260,16 @@
     enddo
 
     q1(:,:) = q0(:,:)
-    if(pbl_on) call pbl_gas_apply(iCell,dt,m_d,q1)
+    if(pbl_on) call pbl_gas_apply(iCell,dt,m_d,q1,pbl_substeps)
     q2(:,:) = q1(:,:)
-    if(cu_on ) call cu_gas_apply (iCell,dt,m_d,q2)
+    if(cu_on ) call cu_gas_apply (iCell,dt,m_d,q2,cu_substeps)
 
     r_pbl(:,:,iCell) = (q1(:,:)-q0(:,:))/dt
     r_cu (:,:,iCell) = (q2(:,:)-q1(:,:))/dt
 
     do n = 1, nTransport
-       if(pbl_on) call budget_accumulate(bud_pbl(n),areaCell(iCell),m_d,q0(n,:),q1(n,:),dt)
-       if(cu_on ) call budget_accumulate(bud_cu (n),areaCell(iCell),m_d,q1(n,:),q2(n,:),dt)
+       if(pbl_on) call budget_accumulate(bud_pbl(n),areaCell(iCell),m_d,q0(n,:),q1(n,:),dt,pbl_substeps)
+       if(cu_on ) call budget_accumulate(bud_cu (n),areaCell(iCell),m_d,q1(n,:),q2(n,:),dt,cu_substeps)
     enddo
  enddo
 
@@ -275,6 +277,11 @@
  if(pbl_any) then
     do n = 1, nTransport
        bud_pbl(n)%refresh_time = pbl_gas_refresh_time()
+    enddo
+ endif
+ if(cu_any) then
+    do n = 1, nTransport
+       bud_cu(n)%refresh_time = cu_gas_refresh_time()
     enddo
  endif
 
@@ -321,48 +328,85 @@
  subroutine tracer_transport_log_budget(dminfo,time_s)
 !=================================================================================================================
 !log the domain budget of the last assembly (config_micm_transport_budget): one line per enabled process and
-!gas, reduced over all ranks, so every rank must call this. time_s is the model time [s] since the start of
-!the run.
+!gas and, with convective transport, one line with the plume census of the held operator, reduced over all
+!ranks, so every rank must call this. time_s is the model time [s] since the start of the run.
  type(dm_info),intent(in):: dminfo
  real(kind=RKIND),intent(in):: time_s
- integer:: n
+ integer:: n,counts(2)
+ real(kind=RKIND):: local(2),global(2)
 
  if(.not.tracer_transport_enabled()) return
  do n = 1, nTransport
     if(pbl_gas_enabled()) call log_budget_line('PBL',n,bud_pbl(n),dminfo,time_s)
     if(cu_gas_enabled() ) call log_budget_line('CU' ,n,bud_cu (n),dminfo,time_s)
  enddo
+ if(cu_gas_enabled()) call log_census_line(dminfo,time_s)
+ if(pbl_gas_mynn_updrafts()) then
+    call pbl_gas_mynn_census(counts)
+    local = real(counts,kind=RKIND)
+    call mpas_dmpar_sum_real_array(dminfo,2,local,global)
+    call mpas_log_write('[transport] MYNN t='//r2s(time_s)// &
+       ' updraft='//i2s(nint(global(1)))//' reversed='//i2s(nint(global(2))))
+ endif
 
  end subroutine tracer_transport_log_budget
 
 !=================================================================================================================
  subroutine log_budget_line(process,n,b,dminfo,time_s)
 !=================================================================================================================
-!sums: masses, increment and active columns; maxima: residual, qmax, refresh time and dt (a rank without
-!active columns holds -1 and 0 for the last two); minimum: qmin. rel = increment/before.
+!sums: masses, increment and active columns; maxima: residual, qmax, refresh time, dt, absolute change
+!and substeps; minimum: qmin. rel = increment/before.
  character(len=*),intent(in):: process
  integer,intent(in):: n
  type(transport_budget_t),intent(in):: b
  type(dm_info),intent(in):: dminfo
  real(kind=RKIND),intent(in):: time_s
- real(kind=RKIND):: s(4),x(4),mn(1),rs(4),rx(4),rmn(1),rel
+ real(kind=RKIND):: s(4),x(6),mn(1),rs(4),rx(6),rmn(1),rel
  character(len=2*StrKIND):: line
 
  s  = (/b%mass_before,b%mass_after,b%increment,real(b%active_columns,kind=RKIND)/)
- x  = (/b%residual,b%qmax,b%refresh_time,b%dt_applied/)
+ x  = (/b%residual,b%qmax,b%refresh_time,b%dt_applied,b%max_dq,real(b%max_nsub,kind=RKIND)/)
  mn = (/b%qmin/)
  call mpas_dmpar_sum_real_array(dminfo,4,s,rs)
- call mpas_dmpar_max_real_array(dminfo,4,x,rx)
+ call mpas_dmpar_max_real_array(dminfo,size(x),x,rx)
  call mpas_dmpar_min_real_array(dminfo,1,mn,rmn)
  rel = rs(3)/max(abs(rs(1)),tiny(1._RKIND))
 
  write(line,'(a)') '[transport] budget '//process//' t='//r2s(time_s)//' gas='//i2s(n)// &
        ' scalar='//i2s(transport_to_scalar(n))//' before='//r2s(rs(1))//' after='//r2s(rs(2))// &
        ' increment='//r2s(rs(3))//' rel='//r2s(rel)//' residual='//r2s(rx(1))//' qmin='//r2s(rmn(1))// &
-       ' qmax='//r2s(rx(2))//' columns='//i2s(nint(rs(4)))//' refresh='//r2s(rx(3))//' dt='//r2s(rx(4))
+       ' qmax='//r2s(rx(2))//' columns='//i2s(nint(rs(4)))//' refresh='//r2s(rx(3))//' dt='//r2s(rx(4))// &
+       ' max_dq='//r2s(rx(5))//' max_nsub='//i2s(nint(rx(6)))
  call mpas_log_write(trim(line))
 
  end subroutine log_budget_line
+
+!=================================================================================================================
+ subroutine log_census_line(dminfo,time_s)
+!=================================================================================================================
+!plume census of the held convective operator's refresh (cu_gas_census), summed over ranks: columns stored,
+!columns of deep, shallow and mid-level convection, detrainments closed by the scheme's adapter and ranks
+!without an active column (all transported gases use the same mask); maximum:
+!the refresh time [s] (-1 before the first refresh).
+ type(dm_info),intent(in):: dminfo
+ real(kind=RKIND),intent(in):: time_s
+ integer:: counts(5)
+ real(kind=RKIND):: s(6),x(1),rs(6),rx(1)
+ character(len=2*StrKIND):: line
+
+ call cu_gas_census(counts)
+ s(1:5) = real(counts,kind=RKIND)
+ s(6) = merge(1._RKIND,0._RKIND,bud_cu(1)%active_columns == 0)
+ x = (/cu_gas_refresh_time()/)
+ call mpas_dmpar_sum_real_array(dminfo,size(s),s,rs)
+ call mpas_dmpar_max_real_array(dminfo,1,x,rx)
+
+ write(line,'(a)') '[transport] census CU t='//r2s(time_s)//' refresh='//r2s(rx(1))// &
+       ' columns='//i2s(nint(rs(1)))//' deep='//i2s(nint(rs(2)))//' shallow='//i2s(nint(rs(3)))// &
+       ' midlevel='//i2s(nint(rs(4)))//' closed='//i2s(nint(rs(5)))//' inactive_ranks='//i2s(nint(rs(6)))
+ call mpas_log_write(trim(line))
+
+ end subroutine log_census_line
 
 !=================================================================================================================
  function r2s(x) result(s)

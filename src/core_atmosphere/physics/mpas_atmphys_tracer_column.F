@@ -16,6 +16,7 @@
           column_flux_divergence,  &
           column_species_mass,     &
           relative_mass_residual,  &
+          transport_operator_valid, &
           transport_budget_t,      &
           budget_reset,            &
           budget_accumulate,       &
@@ -24,6 +25,9 @@
           cache_validation,        &
           tracer_transport_check_capability, &
           transport_cache_validate
+
+ character(len=*),parameter,public:: transport_thread_reason = &
+    'OpenMP threading is not qualified for MICM gas transport; run with one thread'
 
 
 !Closed-column kernels shared by the MICM gas PBL and convective transport.
@@ -47,6 +51,8 @@
     real(kind=RKIND):: residual      = 0._RKIND   ! largest per-column relative mass residual
     real(kind=RKIND):: qmin          = huge(1._RKIND)
     real(kind=RKIND):: qmax          = -huge(1._RKIND)
+    real(kind=RKIND):: max_dq        = 0._RKIND   ! largest absolute layer change [kg/kg dry air]
+    integer:: max_nsub               = 0          ! largest substep count among active columns
     integer:: active_columns         = 0
     real(kind=RKIND):: refresh_time  = -1._RKIND  ! model time of the operator refresh [s]; -1 if unknown
     real(kind=RKIND):: dt_applied    = 0._RKIND   ! time step the tendency was built with [s]
@@ -117,6 +123,22 @@
  end function relative_mass_residual
 
 !=================================================================================================================
+ pure logical function transport_operator_valid(age,dt,interval)
+!=================================================================================================================
+!true when a held operator refreshed age model steps ago (age 0: this step) may still be applied with time step
+!dt: it covers [refresh, refresh + interval), so age*dt < interval. A physics alarm rings at the first step at or
+!after each interval, so the largest age reached is ceiling(interval/dt)-1. The relative margin keeps a step
+!that lands on the next refresh time stale despite rounding.
+ integer,intent(in):: age
+ real(kind=RKIND),intent(in):: dt,interval
+
+ transport_operator_valid = age >= 0
+ if(transport_operator_valid) &
+    transport_operator_valid = real(age,kind=RKIND)*dt < interval*(1._RKIND-1.e-10_RKIND)
+
+ end function transport_operator_valid
+
+!=================================================================================================================
  pure subroutine budget_reset(b)
 !=================================================================================================================
  type(transport_budget_t),intent(out):: b
@@ -127,12 +149,13 @@
  end subroutine budget_reset
 
 !=================================================================================================================
- pure subroutine budget_accumulate(b,area,m_d,q_before,q_after,dt)
+ pure subroutine budget_accumulate(b,area,m_d,q_before,q_after,dt,nsub)
 !=================================================================================================================
 !add one closed column (area [m2]) to the budget of one species and one process.
  type(transport_budget_t),intent(inout):: b
  real(kind=RKIND),intent(in):: area,dt
  real(kind=RKIND),intent(in):: m_d(:),q_before(:),q_after(:)
+ integer,intent(in):: nsub
  real(kind=RKIND):: mass_before,mass_after
 
  mass_before = area*column_species_mass(m_d,q_before)
@@ -144,6 +167,8 @@
  b%residual       = max(b%residual,relative_mass_residual(m_d,q_before,q_after))
  b%qmin           = min(b%qmin,minval(q_after))
  b%qmax           = max(b%qmax,maxval(q_after))
+ b%max_dq         = max(b%max_dq,maxval(abs(q_after-q_before)))
+ b%max_nsub       = max(b%max_nsub,nsub)
  b%active_columns = b%active_columns + 1
  b%dt_applied     = dt
 
